@@ -192,15 +192,10 @@ Response HandleRequest(Runtime& runtime,
             return ErrorResponse(request, http::status::not_found, "Directory not found");
         }
         Json nodes = Json::array();
-        // 元数据只读一次：以前每个条目都重读并重新解析整份 JSON，目录一大就是灾难。
-        Json metadata;
-        {
-            std::lock_guard lock(runtime.metadata_mutex);
-            metadata = ReadMetadataDocument(runtime.config);
-        }
+        const auto metadata = MetadataSnapshot(runtime);
         const auto owner_of = [&metadata](const std::string& node_path) {
-            const auto found = metadata.find(node_path);
-            return found == metadata.end() || !found->is_object()
+            const auto found = metadata->find(node_path);
+            return found == metadata->end() || !found->is_object()
                        ? std::string("unknown")
                        : found->value("owner", std::string("unknown"));
         };
@@ -894,27 +889,7 @@ Response HandleRequest(Runtime& runtime,
             throw;
         }
         runtime.tree.Move(from, to, is_directory);
-        {
-            std::lock_guard metadata_lock(runtime.metadata_mutex);
-            auto document = ReadMetadataDocument(runtime.config);
-            std::vector<std::string> moving_keys;
-            for (auto it = document.begin(); it != document.end(); ++it) {
-                const auto key = std::string(it.key());
-                if (key == from ||
-                    (is_directory && key.size() > from.size() &&
-                     key.compare(0, from.size(), from) == 0 &&
-                     key[from.size()] == '/')) {
-                    moving_keys.push_back(key);
-                }
-            }
-            for (const auto& key : moving_keys) {
-                const auto metadata = document[key];
-                const auto suffix = key == from ? std::string{} : key.substr(from.size());
-                document.erase(key);
-                document[to + suffix] = metadata;
-            }
-            WriteMetadataDocument(runtime.config, document);
-        }
+        MoveMetadataPaths(runtime, from, to, is_directory);
         {
             std::lock_guard document_lock(runtime.document_locks_mutex);
             const std::string lock_source_prefix = from + "/";

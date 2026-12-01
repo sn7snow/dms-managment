@@ -72,9 +72,12 @@ void TrimVersions(Runtime& runtime, const std::string& logical_path);
 // ---- 元数据（file_metadata.json） ----
 Json ReadMetadataDocument(const Config& config);
 void WriteMetadataDocument(const Config& config, const Json& document);
+std::shared_ptr<const Json> MetadataSnapshot(Runtime& runtime);
 void SetMetadataOwner(Runtime& runtime, const std::string& path,
                       const std::string& owner);
 void RemoveMetadataPath(Runtime& runtime, const std::string& path);
+void MoveMetadataPaths(Runtime& runtime, const std::string& from,
+                       const std::string& to, bool directory);
 
 // ---- 时间格式化 ----
 std::string FormatUtcTime(const std::filesystem::file_time_type& time_point);

@@ -63,10 +63,11 @@ void MainWindow::openFile(QTreeWidgetItem* item, const QString& application) {
                                  locked_at);
                 if (launch(local_file)) {
                     status_label_->setText(
-                        lock_held ? tr("已打开并取得编辑锁")
-                                ：(accupied_by.isEmpty()
-                                  ? tr("只读打开，无写权限。")
-                                : tr("只读打开：%1").arg(occupied_by)));
+                        lock_held
+                            ? tr("已打开并取得编辑锁")
+                            : (occupied_by.isEmpty()
+                                   ? tr("只读打开，无写权限。")
+                                   : tr("只读打开：%1").arg(occupied_by)));
                 } else {
                     QMessageBox::warning(
                         this, tr("打开图纸"),

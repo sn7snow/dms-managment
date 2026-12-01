@@ -4,11 +4,29 @@ After=network.target
 
 [Service]
 Type=simple
+User=dmsm
+Group=dmsm
 WorkingDirectory=/opt/dms
 ExecStart=/opt/dms/bin/dms-server --config /opt/dms/etc/config.json
 Restart=on-failure
 RestartSec=5
 UMask=0027
+NoNewPrivileges=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+ReadWritePaths=/opt/dms/.http-tmp /opt/dms/admin /opt/dms/etc /opt/dms/filestore /opt/dms/logs /opt/dms/run /opt/dms/version_store
 
 [Install]
-WantedBy=default.target
+WantedBy=multi-user.target

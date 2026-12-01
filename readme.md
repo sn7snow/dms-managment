@@ -75,7 +75,7 @@ DMS 服务端和客户端源码采用 GPL-3.0-or-later，仓库中的 `LICENSE` 
 - 目录删除提交审批请求；目录会先对用户隐藏，之后由审批任务处理。
 - 审批任务每日运行一次，也可以按部署者维护的计划任务执行。
 - 审批队列位于 `/opt/dms/admin/pending_delete.csv`，在文件库之外，Qt 客户端不能浏览或编辑。四列依次为提交用户、逻辑路径、状态、请求时间；`0` 表示待处理、`1` 表示批准、`2` 表示拒绝。只应修改真实待处理记录的状态，不应伪造记录或改写路径；批准目录会被递归删除。cron 会拒绝删除文件库根目录。
-- 队列属于高权限控制数据，仅授权给受信任的系统操作者。不要通过 Samba 或文件 API 共享写入；编辑时应确保 cron 任务没有运行，完成后再恢复定时器。需立即处理时可运行 `systemctl --user start dms-cron.service`。
+- 队列属于高权限控制数据，仅授权给受信任的系统操作者。不要通过 Samba 或文件 API 共享写入；编辑时应确保 cron 任务没有运行，完成后再恢复定时器。需立即处理时可运行 `sudo systemctl start dms-cron.service`。
 
 文件/版本目录重命名会先持久化到 `/opt/dms/admin/rename_intent.jsonl`，完成后追加完成记录。服务启动时会检查未完成事务，并根据磁盘状态恢复文件与版本目录；跨文件系统移动会明确失败，不会留下无记录的半完成状态。
 
@@ -111,7 +111,7 @@ DMS 服务端和客户端源码采用 GPL-3.0-or-later，仓库中的 `LICENSE` 
    ```
 
 3. 在 `/opt/dms/etc/permissions.csv` 中为该组或用户配置必要的最小权限。
-4. 检查 JSON/CSV 格式后重启服务：`systemctl --user restart dms-server`。账户在服务启动时加载；新用户应重新登录客户端。
+4. 检查 JSON/CSV 格式后重启服务：`sudo systemctl restart dms-server.service`。账户在服务启动时加载；新用户应重新登录客户端。
 
 配置包含口令摘要和服务内部 refresh token，应限制为系统操作者可读写。把账户加入名为 `admin` 的组或将字段设为 `true`，都不会自动授予超级用户权限。
 
@@ -210,8 +210,8 @@ refresh token:只是内部server-cron用来在本地回环是通知服务器：s
 ```sh
 sudoedit /opt/dms/etc/upload-allowlist.txt
 sudoedit /opt/dms/etc/upload-denylist.txt
-systemctl --user restart dms-server
-systemctl --user status dms-server
+sudo systemctl restart dms-server.service
+sudo systemctl status dms-server.service
 ```
 
 配置文件应仅允许系统操作者修改，并确保服务账号有读取权限。项目模板位于 [`etc/upload-allowlist.txt`](./etc/upload-allowlist.txt) 和 [`etc/upload-denylist.txt`](./etc/upload-denylist.txt)；首次部署时将它们复制到 `/opt/dms/etc/`，不要在升级时覆盖已有的现场策略。
@@ -249,15 +249,15 @@ systemctl --user status dms-server
 3. 先备份配置和旧证书，再重启服务并检查状态：
 
    ```sh
-   systemctl --user restart dms-server
-   systemctl --user status dms-server
+   sudo systemctl restart dms-server.service
+   sudo systemctl status dms-server.service
    ```
 
 4. 手动运行一次 cron，验证内部 TLS 请求成功：
 
    ```sh
-   systemctl --user start dms-cron.service
-   systemctl --user status dms-cron.service
+   sudo systemctl start dms-cron.service
+   sudo systemctl status dms-cron.service
    ```
 
    成功时 oneshot 服务会显示 `status=0/SUCCESS`（随后通常回到 `inactive (dead)`），这表示任务已经正常结束。
@@ -312,6 +312,7 @@ CA 证书是公钥证书，可以分发给客户端；服务端私钥必须保�
 - 当前文件存放在 `/opt/dms/filestore/<逻辑路径>`。
 - 版本存放在 `/opt/dms/version_store/<逻辑父目录>/<文件名>/rev_N.<扩展名>`。
 - `/opt/dms/etc/file_metadata.json` 记录文件创建者元数据。
+- 服务启动时会将文件元数据加载到进程内只读快照；元数据变更先同步原子写回 JSON，再发布新快照。运行期间直接手工修改该 JSON 不会立即生效，需重启服务。
 - `/opt/dms/.http-tmp` 暂存流式 HTTP 请求体和临时归档；由服务端创建并设为仅服务账号可访问，正常处理完成后清理。
 - 审计日志写入 `/opt/dms/logs`。
 - 待审批删除记录位于文件库之外的 `/opt/dms/admin/pending_delete.csv`，只应授权给受信任的系统操作者。获准编辑者可批准递归删除目录。
@@ -324,10 +325,10 @@ Ubuntu/Debian 安装依赖并构建：
 
 ```sh
 sudo apt-get install build-essential cmake libboost-system-dev libssl-dev nlohmann-json3-dev
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build --parallel
-ctest --test-dir build --output-on-failure
-cmake --install build --prefix /opt/dms
+cmake -S server -B server/build -DCMAKE_BUILD_TYPE=Release
+cmake --build server/build --parallel
+ctest --test-dir server/build --output-on-failure
+sudo cmake --install server/build --prefix /opt/dms
 ```
 
 服务端所有 target 启用 `-Wall -Wextra -Wpedantic -Wshadow -Werror` 和 RELRO/NOW 链接保护，并以 PIC 构建。可用 `-DDMS_SANITIZE=ON` 开启 ASan/UBSan；若系统安装了 `clang-tidy`，构建会应用仓库 `.clang-tidy` 中的 `bugprone-*` 和 `cert-*` 检查。E2E 测试需要 Python 3 和 curl。
@@ -335,13 +336,44 @@ cmake --install build --prefix /opt/dms
 首次部署时，将 `etc/upload-allowlist.txt` 和 `etc/upload-denylist.txt` 放入 `/opt/dms/etc/`，并确保服务账号可读、仅系统操作者可写；服务端缺少这两份策略文件时会拒绝启动。部署其他配置文件时不要覆盖现有生产配置。修改 server `config.json` 或扩展名策略后重启服务：
 
 ```sh
-systemctl --user restart dms-server
-systemctl --user status dms-server
+sudo systemctl restart dms-server.service
+sudo systemctl status dms-server.service
 ```
 
-当前部署使用 user systemd service。若切换到系统级服务或独立服务账号，应同步检查 `/opt/dms` 所有权、TLS 私钥读取权限和服务启动参数。
+#### 使用专用系统账号部署
+
+部署脚本从自身位置定位服务端源码；例如源码放在 `/home/dms-management` 时，`server/deploy.sh` 即可直接运行。`config.json` 中的 `root` 必须为 `/opt/dms`，运行配置与业务数据位于该目录。先准备有效的 `/opt/dms/etc/config.json`、权限表和上传策略，再以 root 执行：
+
+```sh
+sudo /home/dms-management/server/deploy.sh
+systemctl status dms-server.service dms-cron.timer
+```
+
+脚本检查构建依赖但不会自动安装；Debian/Ubuntu 缺少依赖时可运行：
+
+```sh
+sudo apt-get install build-essential cmake libboost-system-dev libssl-dev nlohmann-json3-dev
+```
+
+脚本创建无登录的系统用户和同名组 `dmsm`，将 `dms-server`、审批 cron 和每日 timer 安装为系统级 systemd 单元，并以 `dmsm` 身份运行。程序和 unit 文件由 root 管理；`/opt/dms` 下必要的数据、配置和运行目录归 `dmsm` 所有。已有文件库、版本、日志、配置和审批目录会保留内容，脚本会递归迁移这些目录的所有权，因此大文件库首次迁移可能需要较长时间。配置文件不会从模板覆盖；配置维护需通过 `sudo`。脚本要求配置及策略文件已经存在，且拒绝相关运行目录为符号链接。
+
+如果旧的 `systemctl --user` 服务或 cron 任务仍在运行，先以旧服务账号执行 `systemctl --user disable --now dms-server.service dms-cron.timer dms-cron.service`，再运行脚本；脚本也会检查 PID/审批锁，发现仍有进程持锁时会中止。配置的 TLS 证书、私钥和 CA 文件应放在 `/opt/dms` 下供 systemd 沙箱读取；不要把私钥放进源码目录。部署后可用 `sudo systemctl restart dms-server.service` 重启服务，`sudo systemctl start dms-cron.service` 手动处理审批队列。
 
 ### 7.2 Windows Qt Client
+
+#### Linux Qt Client
+
+Debian/Ubuntu 桌面环境需要 Qt 6 开发包和对应的 Qt 平台插件：
+
+```sh
+sudo apt-get install build-essential cmake qt6-base-dev qt6-qpa-plugins qt6-wayland
+cmake -S qt-client -B /tmp/dms-qt-client-build -DCMAKE_BUILD_TYPE=Release
+cmake --build /tmp/dms-qt-client-build --parallel
+sudo cmake --install /tmp/dms-qt-client-build --prefix /opt/dms/client
+/opt/dms/client/bin/dms-qt-client
+```
+
+客户端连接配置安装在 `/opt/dms/client/bin/server-connection.json`；按服务端监听地址、端口和 TLS 设置修改该文件。图标和背景资源可选，缺少时客户端仍可运行。
 
 使用安装了 Qt 6.4+ 与匹配 MSVC kit 的 Developer PowerShell：
 

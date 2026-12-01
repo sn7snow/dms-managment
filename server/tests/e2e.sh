@@ -58,6 +58,12 @@ config = {
 (root / "etc" / "upload-denylist.txt").write_text("", encoding="utf-8")
 (root / "admin").mkdir()
 (root / "admin" / "pending_delete.csv").write_text("", encoding="utf-8")
+(root / "filestore").mkdir()
+(root / "filestore" / "bootstrap.dwg").write_bytes(b"existing file\n")
+(root / "etc" / "file_metadata.json").write_text(
+    json.dumps({"/bootstrap.dwg": {"owner": "bootstrap", "created_at": "test"}}),
+    encoding="utf-8",
+)
 (root / "payload.dwg").write_bytes(b"dms end-to-end payload\n")
 (root / "overwrite.dwg").write_bytes(b"overwritten current revision\n")
 (root / "create-new.dwg").write_bytes(b"new revision content\n")
@@ -93,7 +99,8 @@ auth_header="Authorization: Bearer $token"
 list_response=$("$curl" --fail --silent --show-error \
     -H "$auth_header" "$base_url/api/list?path=%2F")
 "$python" -c \
-    'import json,sys; assert json.load(sys.stdin)["nodes"] == []' <<<"$list_response"
+    'import json,sys; n=json.load(sys.stdin)["nodes"]; assert len(n) == 1 and n[0]["name"] == "bootstrap.dwg" and n[0]["owner"] == "bootstrap"' \
+    <<<"$list_response"
 
 "$curl" --fail --silent --show-error \
     -H "$auth_header" \
@@ -102,7 +109,7 @@ list_response=$("$curl" --fail --silent --show-error \
 list_response=$("$curl" --fail --silent --show-error \
     -H "$auth_header" "$base_url/api/list?path=%2F")
 "$python" -c \
-    'import json,sys; n=json.load(sys.stdin)["nodes"][0]; assert n["name"] == "sample.dwg" and n["save_mode"] == 0' \
+    'import json,sys; n=next(n for n in json.load(sys.stdin)["nodes"] if n["name"] == "sample.dwg"); assert n["save_mode"] == 0 and n["owner"] == "qa"' \
     <<<"$list_response"
 
 open_response=$("$curl" --fail --silent --show-error \
@@ -163,6 +170,19 @@ versions=$("$curl" --fail --silent --show-error \
     -H "$auth_header" -H 'Content-Type: application/json' \
     --data '{"from":"/sample.dwg","to":"/renamed.dwg"}' \
     "$base_url/api/rename" >/dev/null
+list_response=$("$curl" --fail --silent --show-error \
+    -H "$auth_header" "$base_url/api/list?path=%2F")
+"$python" - "$data_dir/etc/file_metadata.json" <<'PY'
+import json
+import pathlib
+import sys
+
+metadata = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+assert "/sample.dwg" not in metadata and metadata["/renamed.dwg"]["owner"] == "qa"
+PY
+"$python" -c \
+    'import json,sys; n=next(n for n in json.load(sys.stdin)["nodes"] if n["name"] == "renamed.dwg"); assert n["owner"] == "qa"' \
+    <<<"$list_response"
 
 "$curl" --fail --silent --show-error -X DELETE \
     -H "$auth_header" "$base_url/api/file?path=%2Frenamed.dwg" >/dev/null
@@ -170,5 +190,13 @@ if [[ -e "$data_dir/filestore/renamed.dwg" ]]; then
     echo "E2E delete did not remove the renamed file" >&2
     exit 1
 fi
+"$python" - "$data_dir/etc/file_metadata.json" <<'PY'
+import json
+import pathlib
+import sys
+
+metadata = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+assert "/renamed.dwg" not in metadata and metadata["/bootstrap.dwg"]["owner"] == "bootstrap"
+PY
 
 echo "DMS login/list/upload/rename/delete E2E passed"

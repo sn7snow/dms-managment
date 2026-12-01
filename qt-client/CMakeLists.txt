@@ -9,14 +9,19 @@ find_package(Qt6 6.4 REQUIRED COMPONENTS Widgets Network)
 
 qt_standard_project_setup()
 
+set(DMS_CONNECTION_CONFIG
+    "${CMAKE_CURRENT_SOURCE_DIR}/../server/etc/server-connection.json")
+
 configure_file(
-    "${CMAKE_CURRENT_SOURCE_DIR}/../etc/server-connection.json"
+    "${DMS_CONNECTION_CONFIG}"
     "${CMAKE_CURRENT_BINARY_DIR}/server-connection.json"
     COPYONLY
 )
 
-file(COPY "${CMAKE_CURRENT_SOURCE_DIR}/theme"
-     DESTINATION "${CMAKE_CURRENT_BINARY_DIR}")
+if(IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/theme")
+    file(COPY "${CMAKE_CURRENT_SOURCE_DIR}/theme"
+         DESTINATION "${CMAKE_CURRENT_BINARY_DIR}")
+endif()
 
 
 qt_add_executable(dms-qt-client
@@ -45,6 +50,8 @@ else()
 endif()
 
 install(TARGETS dms-qt-client RUNTIME DESTINATION bin)
-install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/../etc/server-connection.json"
+install(FILES "${DMS_CONNECTION_CONFIG}"
         DESTINATION bin)
-install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/theme" DESTINATION bin)
+if(IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/theme")
+    install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/theme" DESTINATION bin)
+endif()

@@ -15,6 +15,7 @@
 #include <chrono>
 #include <deque>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
@@ -39,6 +40,9 @@ namespace beast = boost::beast;
 namespace http = beast::http;
 using tcp = asio::ip::tcp;
 using Json = nlohmann::json;
+
+Json ReadMetadataDocument(const Config& config);
+
 struct Response {
     http::message_generator message;
     std::filesystem::path cleanup_file;
@@ -134,7 +138,8 @@ struct Runtime {
     std::shared_mutex pending_gate;
     std::mutex document_locks_mutex;
     std::unordered_map<std::string, HeldLock> document_locks;
-    std::mutex metadata_mutex;
+    mutable std::shared_mutex metadata_mutex;
+    std::shared_ptr<const Json> metadata_document;
     NotificationBus notifications;
 
     explicit Runtime(Config value)
@@ -148,6 +153,8 @@ struct Runtime {
         std::filesystem::create_directories(config.FileStore());
         std::filesystem::create_directories(config.VersionStore());
         std::filesystem::create_directories(config.Logs());
+        metadata_document =
+            std::make_shared<const Json>(ReadMetadataDocument(config));
 #ifndef _WIN32
         // 审计、配置与删除队列都落在这些目录里，收紧到仅属主可用。
         const std::array<std::filesystem::path, 3> restricted = {

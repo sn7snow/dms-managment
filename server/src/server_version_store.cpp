@@ -164,23 +164,69 @@ void WriteMetadataDocument(const Config& config, const Json& document) {
     std::filesystem::rename(temporary, file);
 }
 
+std::shared_ptr<const Json> MetadataSnapshot(Runtime& runtime) {
+    std::shared_lock lock(runtime.metadata_mutex);
+    if (!runtime.metadata_document) {
+        throw std::logic_error("Metadata cache has not been initialized");
+    }
+    return runtime.metadata_document;
+}
+
 void SetMetadataOwner(Runtime& runtime, const std::string& path, const std::string& owner) {
-    std::lock_guard lock(runtime.metadata_mutex);
-    auto document = ReadMetadataDocument(runtime.config);
+    std::unique_lock lock(runtime.metadata_mutex);
+    if (!runtime.metadata_document) {
+        throw std::logic_error("Metadata cache has not been initialized");
+    }
+    auto document = *runtime.metadata_document;
     const auto found = document.find(path);
     if (found != document.end() && found->is_object() &&
         found->value("owner", std::string{}).size() > 0) {
         return;
     }
     document[path] = Json{{"owner", owner}, {"created_at", UtcTimestamp()}};
-    WriteMetadataDocument(runtime.config, document);
+    auto updated = std::make_shared<const Json>(std::move(document));
+    WriteMetadataDocument(runtime.config, *updated);
+    runtime.metadata_document = std::move(updated);
 }
 
 void RemoveMetadataPath(Runtime& runtime, const std::string& path) {
-    std::lock_guard lock(runtime.metadata_mutex);
-    auto document = ReadMetadataDocument(runtime.config);
+    std::unique_lock lock(runtime.metadata_mutex);
+    if (!runtime.metadata_document) {
+        throw std::logic_error("Metadata cache has not been initialized");
+    }
+    auto document = *runtime.metadata_document;
     document.erase(path);
-    WriteMetadataDocument(runtime.config, document);
+    auto updated = std::make_shared<const Json>(std::move(document));
+    WriteMetadataDocument(runtime.config, *updated);
+    runtime.metadata_document = std::move(updated);
+}
+
+void MoveMetadataPaths(Runtime& runtime, const std::string& from,
+                       const std::string& to, bool directory) {
+    std::unique_lock lock(runtime.metadata_mutex);
+    if (!runtime.metadata_document) {
+        throw std::logic_error("Metadata cache has not been initialized");
+    }
+    auto document = *runtime.metadata_document;
+    std::vector<std::string> moving_keys;
+    for (auto it = document.begin(); it != document.end(); ++it) {
+        const auto key = std::string(it.key());
+        if (key == from ||
+            (directory && key.size() > from.size() &&
+             key.compare(0, from.size(), from) == 0 &&
+             key[from.size()] == '/')) {
+            moving_keys.push_back(key);
+        }
+    }
+    for (const auto& key : moving_keys) {
+        const auto metadata = document[key];
+        const auto suffix = key == from ? std::string{} : key.substr(from.size());
+        document.erase(key);
+        document[to + suffix] = metadata;
+    }
+    auto updated = std::make_shared<const Json>(std::move(document));
+    WriteMetadataDocument(runtime.config, *updated);
+    runtime.metadata_document = std::move(updated);
 }
 
 }  // namespace dms::server

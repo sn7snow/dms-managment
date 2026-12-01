@@ -94,12 +94,11 @@ void SendRefreshRequest(Stream& stream, const std::string& token) {
 
 void NotifyServer(const dms::Config& config) {
     asio::io_context io;
-    tcp::resolver resolver(io);
-    const auto endpoints = resolver.resolve("127.0.0.1",
-                                             std::to_string(config.port));
+    const tcp::endpoint endpoint{asio::ip::make_address("127.0.0.1"),
+                                 config.port};
     if (config.tls_cert_file.empty()) {
         beast::tcp_stream stream(io);
-        stream.connect(endpoints);
+        stream.socket().connect(endpoint);
         SendRefreshRequest(stream, config.refresh_token);
         beast::error_code ignored;
         stream.socket().shutdown(tcp::socket::shutdown_both, ignored);
@@ -124,7 +123,7 @@ void NotifyServer(const dms::Config& config) {
         return X509_check_ip_asc(
                    X509_STORE_CTX_get_current_cert(store), "127.0.0.1", 0) == 1;
     });
-    asio::connect(stream.next_layer().socket(), endpoints);
+    stream.next_layer().socket().connect(endpoint);
     stream.handshake(asio::ssl::stream_base::client);
     SendRefreshRequest(stream, config.refresh_token);
     beast::error_code ignored;
