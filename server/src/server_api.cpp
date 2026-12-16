@@ -492,16 +492,57 @@ Response HandleRequest(Runtime& runtime,
         } else {
             StageRequestBody(body_file, staging);
         }
+        std::filesystem::path version_backup;
+        if (save_mode == SaveMode::OVERWRITE_LAST &&
+            requested_version > 0) {
+            version_backup = workspace_file.string() + "." +
+                             MakeRandomToken() + ".revbak";
+            std::filesystem::copy_file(
+                VersionFile(runtime.config, path, requested_version),
+                version_backup,
+                std::filesystem::copy_options::overwrite_existing);
+        }
+        const int prior_revision = LatestRevision(runtime.config, path);
+        int saved_revision =
+            prior_revision == 0
+                ? 1
+                : save_mode == SaveMode::CREATE_NEW
+                    ? prior_revision + 1
+                    : prior_revision;
         try {
+            saved_revision =
+                SaveVersion(runtime, path, staging, save_mode);
             std::filesystem::rename(staging, workspace_file);
         } catch (...) {
             std::error_code ignored;
             std::filesystem::remove(staging, ignored);
+            if (!version_backup.empty()) {
+                try {
+                    std::filesystem::copy_file(
+                        version_backup,
+                        VersionFile(runtime.config, path, requested_version),
+                        std::filesystem::copy_options::overwrite_existing);
+                } catch (const std::exception& restore_error) {
+                    std::cerr << "Failed to restore version during save rollback: "
+                              << restore_error.what() << '\n';
+                }
+            } else {
+                std::filesystem::remove(
+                    VersionFile(runtime.config, path,
+                                saved_revision),
+                    ignored);
+            }
+            if (!version_backup.empty()) {
+                std::filesystem::remove(version_backup, ignored);
+            }
             throw;
         }
-        SaveVersion(runtime, path, workspace_file, save_mode);
+        if (!version_backup.empty()) {
+            std::error_code ignored;
+            std::filesystem::remove(version_backup, ignored);
+        }
         TrimVersions(runtime, path);
-        const int version = LatestRevision(runtime.config, path);
+        const int version = saved_revision;
         runtime.tree.Upsert(path, false);
         SetMetadataOwner(runtime, path, user->user);
         runtime.audit.Write(user->user, ip, "SAVE", path,
@@ -589,16 +630,38 @@ Response HandleRequest(Runtime& runtime,
         } else {
             StageRequestBody(body_file, temporary);
         }
+        {
+            std::error_code existing_error;
+            const auto existing_size =
+                std::filesystem::file_size(destination, existing_error);
+            std::error_code incoming_error;
+            const auto incoming_size =
+                body_file.empty()
+                    ? static_cast<std::uintmax_t>(request.body().size())
+                    : std::filesystem::file_size(temporary, incoming_error);
+            if (incoming_size == 0 && !existing_error &&
+                existing_size > 0) {
+                std::filesystem::remove(temporary);
+                return ErrorResponse(request, http::status::bad_request,
+                                     "EMPTY_BODY");
+            }
+        }
+        int uploaded_revision =
+            LatestRevision(runtime.config, path) + 1;
         try {
+            uploaded_revision =
+                SaveVersion(runtime, path, temporary, SaveMode::CREATE_NEW);
             std::filesystem::rename(temporary, destination);
         } catch (...) {
             std::error_code ignored;
             std::filesystem::remove(temporary, ignored);
+            std::filesystem::remove(
+                VersionFile(runtime.config, path, uploaded_revision),
+                ignored);
             throw;
         }
-        SaveVersion(runtime, path, destination, SaveMode::CREATE_NEW);
         TrimVersions(runtime, path);
-        const int version = LatestRevision(runtime.config, path);
+        const int version = uploaded_revision;
         runtime.tree.Upsert(path, false);
         SetMetadataOwner(runtime, path, user->user);
         runtime.audit.Write(user->user, ip, "UPLOAD", path,

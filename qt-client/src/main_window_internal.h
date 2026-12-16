@@ -12,6 +12,7 @@
 #include <QColor>
 #include <QCursor>
 #include <QDesktopServices>
+#include <QCollator>
 #include <QDir>
 #include <QFile>
 #include <QFileDialog>
@@ -56,6 +57,7 @@
 #include <QSlider>
 
 #include <utility>
+#include <algorithm>
 
 namespace {
 
@@ -116,6 +118,24 @@ constexpr int PermissionCount = 7;
     if (item == nullptr) return false;
     const auto bits = item->data(0, PermissionsRole).toString();
     return index >= 0 && index < bits.size() && bits.at(index) == '1';
+}
+
+[[maybe_unused]] void SortChildrenNaturally(QTreeWidgetItem* parent) {
+    if (parent == nullptr) return;
+    auto children = parent->takeChildren();
+    QCollator collator;
+    collator.setNumericMode(true);
+    collator.setCaseSensitivity(Qt::CaseInsensitive);
+    std::sort(children.begin(), children.end(),
+              [&collator](const QTreeWidgetItem* left,
+                          const QTreeWidgetItem* right) {
+                  const int compared = collator.compare(
+                      left->text(0), right->text(0));
+                  return compared == 0
+                             ? left->text(0) < right->text(0)
+                             : compared < 0;
+              });
+    parent->addChildren(children);
 }
 
 [[maybe_unused]] QString FormatFileSize(qint64 bytes) {

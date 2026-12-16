@@ -28,6 +28,46 @@ using tcp = asio::ip::tcp;
 
 namespace {
 
+void RemoveMetadataSubtree(const dms::Config& config,
+                           const std::string& logical_path) {
+    const auto file = config.MetadataFile();
+    nlohmann::json document = nlohmann::json::object();
+    if (std::filesystem::exists(file)) {
+        std::ifstream input(file);
+        if (!input) {
+            throw std::runtime_error("Cannot read metadata file: " + file.string());
+        }
+        input >> document;
+        if (!document.is_object()) {
+            throw std::runtime_error("Metadata file must contain a JSON object");
+        }
+    }
+    const std::string prefix = logical_path + "/";
+    for (auto it = document.begin(); it != document.end();) {
+        const auto key = it.key();
+        if (key == logical_path ||
+            key.compare(0, prefix.size(), prefix) == 0) {
+            it = document.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    std::filesystem::create_directories(file.parent_path());
+    const auto temporary = file.string() + ".cron.tmp";
+    std::ofstream output(temporary, std::ios::trunc);
+    if (!output) {
+        throw std::runtime_error("Cannot write metadata file: " + temporary);
+    }
+    output << document.dump(2, ' ', false,
+                            nlohmann::json::error_handler_t::replace)
+           << '\n';
+    output.flush();
+    if (!output) {
+        throw std::runtime_error("Cannot flush metadata file: " + temporary);
+    }
+    std::filesystem::rename(temporary, file);
+}
+
 class PendingFileLock {
 public:
     explicit PendingFileLock(const std::filesystem::path& path) {
@@ -208,6 +248,7 @@ int main(int argc, char* argv[]) {
                 if (std::filesystem::exists(versions)) {
                     std::filesystem::remove_all(versions);
                 }
+                RemoveMetadataSubtree(config, logical_path);
                 audit.Write(fields[0], "127.0.0.1", "DELETE", logical_path,
                             "审批删除文件夹");
                 std::cout << "Approved deletion: " << logical_path << '\n';

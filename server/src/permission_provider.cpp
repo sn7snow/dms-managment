@@ -2,6 +2,7 @@
 #include "dms/permission_provider.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <fstream>
 #include <iostream>
 #include <mutex>
@@ -127,6 +128,51 @@ std::string NormalizeLogicalPath(const std::string& path) {
         start = end + 1;
     }
     return normalized;
+}
+
+bool NaturalLess(const std::string& left, const std::string& right) {
+    std::size_t left_index = 0;
+    std::size_t right_index = 0;
+    while (left_index < left.size() && right_index < right.size()) {
+        if (std::isdigit(static_cast<unsigned char>(left[left_index])) &&
+            std::isdigit(static_cast<unsigned char>(right[right_index]))) {
+            const auto left_start = left_index;
+            const auto right_start = right_index;
+            while (left_index < left.size() &&
+                   std::isdigit(static_cast<unsigned char>(left[left_index]))) {
+                ++left_index;
+            }
+            while (right_index < right.size() &&
+                   std::isdigit(static_cast<unsigned char>(right[right_index]))) {
+                ++right_index;
+            }
+            auto left_digits = std::string_view(left).substr(
+                left_start, left_index - left_start);
+            auto right_digits = std::string_view(right).substr(
+                right_start, right_index - right_start);
+            while (!left_digits.empty() && left_digits.front() == '0') {
+                left_digits.remove_prefix(1);
+            }
+            while (!right_digits.empty() && right_digits.front() == '0') {
+                right_digits.remove_prefix(1);
+            }
+            if (left_digits.size() != right_digits.size()) {
+                return left_digits.size() < right_digits.size();
+            }
+            if (left_digits != right_digits) {
+                return left_digits < right_digits;
+            }
+            continue;
+        }
+        if (left[left_index] != right[right_index]) {
+            const auto left_char = static_cast<unsigned char>(left[left_index]);
+            const auto right_char = static_cast<unsigned char>(right[right_index]);
+            return left_char < right_char;
+        }
+        ++left_index;
+        ++right_index;
+    }
+    return left.size() - left_index < right.size() - right_index;
 }
 
 CsvPermissionProvider::CsvPermissionProvider(std::filesystem::path file)

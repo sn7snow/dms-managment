@@ -65,8 +65,8 @@ std::filesystem::path VersionFile(const Config& config,
                                   const std::string& logical_path, int revision);
 std::vector<int> Revisions(const Config& config, const std::string& logical_path);
 int LatestRevision(const Config& config, const std::string& logical_path);
-void SaveVersion(Runtime& runtime, const std::string& logical_path,
-                 const std::filesystem::path& workspace_file, SaveMode mode);
+int SaveVersion(Runtime& runtime, const std::string& logical_path,
+                const std::filesystem::path& workspace_file, SaveMode mode);
 void TrimVersions(Runtime& runtime, const std::string& logical_path);
 
 // ---- 元数据（file_metadata.json） ----
@@ -76,6 +76,7 @@ std::shared_ptr<const Json> MetadataSnapshot(Runtime& runtime);
 void SetMetadataOwner(Runtime& runtime, const std::string& path,
                       const std::string& owner);
 void RemoveMetadataPath(Runtime& runtime, const std::string& path);
+void RemoveMetadataSubtree(const Config& config, const std::string& path);
 void MoveMetadataPaths(Runtime& runtime, const std::string& from,
                        const std::string& to, bool directory);
 

@@ -106,6 +106,7 @@ void MainWindow::loadChildren(QTreeWidgetItem* parent) {
                             addNode(current_parent, node.toObject());
                         }
                     }
+                    SortChildrenNaturally(current_parent);
                     const QString prefix = path == "/" ? "/" : path + "/";
                     for (auto it = pending_expanded_paths_.begin();
                          it != pending_expanded_paths_.end();) {

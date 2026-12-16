@@ -95,6 +95,20 @@ DMS 服务端和客户端源码采用 GPL-3.0-or-later，仓库中的 `LICENSE` 
 
 实际用户清单以服务器 `config.json` 为准。账户由系统操作者添加；Qt 客户端没有用户管理功能，应用内的 `admin` 用户也不能新增账户。
 
+### 4.1.1 修改组名
+1. 改组名需要同时修改两个地方：
+修改 /opt/dms/etc/config.json
+将用户的 groups 数组中的旧组名改为新组名。例如：
+"groups": ["新组名"]
+
+2. 修改 /opt/dms/etc/permissions.csv
+将对应的对象名统一改为新组名。例如：
+/1.技术部,新组名,1,0,0,0,0,0,0,0
+
+3. 修改后重启服务使配置重新加载：
+sudo systemctl restart dms-server.service
+
+
 #### 系统操作者新增用户
 
 1. 在服务器受信任的交互式终端运行 `/opt/dms/bin/dms-server --hash-password`，按提示输入新用户密码。命令输出 `pass_salt` 和 `pass_hash`；不要把密码作为命令行参数，也不要保存明文密码。

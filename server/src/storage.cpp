@@ -27,6 +27,18 @@
 namespace dms {
 namespace {
 
+void SortTreeNodes(std::vector<TreeNode>& nodes) {
+    std::sort(nodes.begin(), nodes.end(),
+              [](const TreeNode& left, const TreeNode& right) {
+                  if (NaturalLess(left.name, right.name)) return true;
+                  if (NaturalLess(right.name, left.name)) return false;
+                  return left.name < right.name;
+              });
+}
+
+}  // namespace
+namespace {
+
 class PendingFileLock {
 public:
     explicit PendingFileLock(const std::filesystem::path& path) {
@@ -797,6 +809,10 @@ void TreeIndex::Build(const std::filesystem::path& root) {
         }
     };
     walk(std::filesystem::weakly_canonical(root), "/");
+    for (auto& [directory, nodes] : next) {
+        (void)directory;
+        SortTreeNodes(nodes);
+    }
     std::unique_lock lock(mutex_);
     children_ = std::move(next);
 }
@@ -829,6 +845,7 @@ void TreeIndex::Upsert(const std::string& path, bool directory) {
     if (directory) {
         children_.try_emplace(normalized);
     }
+    SortTreeNodes(nodes);
 }
 
 void TreeIndex::Remove(const std::string& path) {
@@ -888,6 +905,7 @@ void TreeIndex::Move(const std::string& from, const std::string& to,
         return node.path == new_path;
     });
     new_nodes.push_back({new_name, new_path, directory});
+    SortTreeNodes(new_nodes);
     for (auto& [key, nodes] : subtree) {
         const auto suffix = key == old_path ? std::string{} : key.substr(old_path.size());
         const auto moved_key = new_path + suffix;

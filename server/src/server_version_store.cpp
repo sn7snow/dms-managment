@@ -68,15 +68,24 @@ int LatestRevision(const Config& config, const std::string& logical_path) {
     return revisions.empty() ? 0 : revisions.back();
 }
 
-void SaveVersion(Runtime& runtime, const std::string& logical_path,
-                 const std::filesystem::path& workspace_file, SaveMode mode) {
+int SaveVersion(Runtime& runtime, const std::string& logical_path,
+                const std::filesystem::path& workspace_file, SaveMode mode) {
     const int latest = LatestRevision(runtime.config, logical_path);
     const int revision = latest == 0 ? 1
                          : mode == SaveMode::CREATE_NEW ? latest + 1 : latest;
     std::filesystem::create_directories(VersionDirectory(runtime.config, logical_path));
-    std::filesystem::copy_file(workspace_file,
-                               VersionFile(runtime.config, logical_path, revision),
-                               std::filesystem::copy_options::overwrite_existing);
+    const auto final_file = VersionFile(runtime.config, logical_path, revision);
+    const auto temporary = final_file.string() + "." + MakeRandomToken() + ".tmp";
+    try {
+        std::filesystem::copy_file(workspace_file, temporary,
+                                   std::filesystem::copy_options::overwrite_existing);
+        std::filesystem::rename(temporary, final_file);
+    } catch (...) {
+        std::error_code ignored;
+        std::filesystem::remove(temporary, ignored);
+        throw;
+    }
+    return revision;
 }
 
 void TrimVersions(Runtime& runtime, const std::string& logical_path) {
@@ -113,10 +122,15 @@ void TrimVersions(Runtime& runtime, const std::string& logical_path) {
 
     for (const int revision : revisions) {
         if (revision == latest || retained.contains(revision)) continue;
-        if (!std::filesystem::remove(
-                VersionFile(runtime.config, logical_path, revision))) {
-            throw std::runtime_error("Unable to remove expired version rev_" +
-                                     std::to_string(revision));
+        try {
+            if (!std::filesystem::remove(
+                    VersionFile(runtime.config, logical_path, revision))) {
+                std::cerr << "Unable to remove expired version rev_"
+                          << revision << '\n';
+            }
+        } catch (const std::exception& error) {
+            std::cerr << "Unable to remove expired version rev_"
+                      << revision << ": " << error.what() << '\n';
         }
     }
 }
@@ -199,6 +213,22 @@ void RemoveMetadataPath(Runtime& runtime, const std::string& path) {
     auto updated = std::make_shared<const Json>(std::move(document));
     WriteMetadataDocument(runtime.config, *updated);
     runtime.metadata_document = std::move(updated);
+}
+
+void RemoveMetadataSubtree(const Config& config, const std::string& path) {
+    const auto document = ReadMetadataDocument(config);
+    auto updated = document;
+    const std::string prefix = path == "/" ? "/" : path + "/";
+    for (auto it = updated.begin(); it != updated.end();) {
+        const auto key = it.key();
+        if (key == path ||
+            (path != "/" && key.compare(0, prefix.size(), prefix) == 0)) {
+            it = updated.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    WriteMetadataDocument(config, updated);
 }
 
 void MoveMetadataPaths(Runtime& runtime, const std::string& from,

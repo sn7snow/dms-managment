@@ -62,5 +62,6 @@ private:
 
 std::vector<std::string> ParseCsvRow(const std::string& row);
 std::string NormalizeLogicalPath(const std::string& path);
+bool NaturalLess(const std::string& left, const std::string& right);
 
 }  // namespace dms
