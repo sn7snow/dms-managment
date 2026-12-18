@@ -67,6 +67,65 @@ int main() {
                                    dms::Action::RENAME).allowed,
                 "Legacy permission rows should deny rename by default");
 
+        const auto managed_permissions_file =
+            root / "etc" / "managed-permissions.csv";
+        {
+            std::ofstream output(managed_permissions_file);
+            output << "路径,对象(部门/用户),读,写,删,手动增版,手动删版,"
+                      "保存策略,上传,重命名/移动\n"
+                   << "/secure/,design,1,0,0,0,0,0,0,0\n";
+        }
+        dms::CsvPermissionProvider managed_permissions(
+            managed_permissions_file);
+        const auto permission_snapshot =
+            managed_permissions.ReadAdminSnapshot();
+        Require(permission_snapshot.rules.size() == 1 &&
+                    permission_snapshot.revision.size() == 64,
+                "Admin permission snapshots should include rules and SHA-256 revision");
+        auto modified_rules = permission_snapshot.rules;
+        modified_rules.front().write = true;
+        const auto saved_permissions = managed_permissions.ReplaceAdminRules(
+            permission_snapshot.revision, modified_rules);
+        Require(saved_permissions.revision != permission_snapshot.revision &&
+                    managed_permissions
+                        .Check("alice", {"design"}, "/secure/file.dwg",
+                               dms::Action::WRITE)
+                        .allowed,
+                "Admin permission updates should atomically update active ACL rules");
+        const auto stable_permission_contents = [&] {
+            std::ifstream input(managed_permissions_file, std::ios::binary);
+            return std::string(std::istreambuf_iterator<char>(input), {});
+        }();
+        bool rejected_stale_permissions = false;
+        try {
+            (void)managed_permissions.ReplaceAdminRules(
+                permission_snapshot.revision, permission_snapshot.rules);
+        } catch (const std::domain_error&) {
+            rejected_stale_permissions = true;
+        }
+        Require(rejected_stale_permissions &&
+                    [&] {
+                        std::ifstream input(managed_permissions_file,
+                                            std::ios::binary);
+                        return std::string(
+                                   std::istreambuf_iterator<char>(input), {}) ==
+                               stable_permission_contents;
+                    }(),
+                "Stale permission revisions must not overwrite newer ACL changes");
+        {
+            std::ofstream output(managed_permissions_file,
+                                 std::ios::binary | std::ios::trunc);
+            output << "/broken/,design,1,0,0,0,0,2,0,0\n";
+        }
+        bool rejected_malformed_permissions = false;
+        try {
+            (void)managed_permissions.ReadAdminSnapshot();
+        } catch (const std::runtime_error&) {
+            rejected_malformed_permissions = true;
+        }
+        Require(rejected_malformed_permissions,
+                "Admin permission management must reject malformed ACL rows");
+
         bool rejected = false;
         try {
             (void)dms::NormalizeLogicalPath("/drawings/../secret");
@@ -157,6 +216,42 @@ int main() {
         Require(auth.Login("newuser", "new-user-reset-password").has_value(),
                 "Re-enabling an account should restore login");
 
+        const auto groups_before_rename = auth.ListGroupAccounts();
+        const auto design_group = std::find_if(
+            groups_before_rename.begin(), groups_before_rename.end(),
+            [](const dms::GroupAccount& group) {
+                return group.name == "design";
+            });
+        Require(design_group != groups_before_rename.end() &&
+                    design_group->member_count == 1,
+                "Group management should report the current member count");
+        auth.RenameGroup(design_group->id, "design-renamed");
+        const auto users_after_group_rename = auth.ListUsers();
+        const auto renamed_group_user = std::find_if(
+            users_after_group_rename.begin(), users_after_group_rename.end(),
+            [created_id](const dms::UserAccount& account) {
+                return account.id == created_id;
+            });
+        Require(renamed_group_user != users_after_group_rename.end() &&
+                    renamed_group_user->groups ==
+                        std::vector<std::string>{"design-renamed"},
+                "Group renaming should preserve membership through its stable ID");
+        dms::CsvPermissionProvider group_renamed_permissions(permissions_file);
+        Require(group_renamed_permissions.Check(
+                    "someone", {"design-renamed"}, "/drawings/plan.dwg",
+                    dms::Action::WRITE).allowed,
+                "Group renaming should preserve its exact ACL rules");
+        bool rejected_used_group_delete = false;
+        try {
+            auth.DeleteGroup(design_group->id);
+        } catch (const std::domain_error&) {
+            rejected_used_group_delete = true;
+        }
+        Require(rejected_used_group_delete,
+                "Groups with users or ACL rules must not be deleted");
+        const auto empty_group_id = auth.CreateGroup("empty-group");
+        auth.DeleteGroup(empty_group_id);
+
         bool rejected_last_admin = false;
         const auto administrator = std::find_if(
             accounts.begin(), accounts.end(),
@@ -187,11 +282,35 @@ int main() {
             notifications.Publish(std::to_string(i));
         }
         const auto messages = notifications.Take("session");
-        Require(messages.size() == 100,
-                "Notification mailboxes should retain at most 100 messages");
-        Require(messages.front().at("text") == "50" &&
+        Require(messages.size() == 3,
+                "Taking notifications should return only the latest three messages");
+        Require(messages.front().at("text") == "147" &&
                     messages.back().at("text") == "149",
-                "Notification overflow should discard the oldest messages");
+                "Taking notifications should discard old messages");
+        Require(notifications.Take("session").empty(),
+                "Taking notifications should clear the mailbox");
+
+        notifications.PublishLockState("/drawing.dwg", "alice", "old");
+        notifications.Publish("First message");
+        notifications.PublishLockState("/drawing.dwg", "bob", "new");
+        notifications.PublishLockState("/other.dwg", "carol", "latest");
+        notifications.Publish("Second message");
+        const auto coalesced = notifications.Take("session");
+        std::size_t drawing_lock_count = 0;
+        bool latest_drawing_lock = false;
+        for (const auto& message : coalesced) {
+            if (message.value("type", std::string{}) == "lock" &&
+                message.value("path", std::string{}) == "/drawing.dwg") {
+                ++drawing_lock_count;
+                latest_drawing_lock =
+                    message.value("user", std::string{}) == "bob" &&
+                    message.value("locked_at", std::string{}) == "new";
+            }
+        }
+        Require(drawing_lock_count == 1 && latest_drawing_lock,
+                "Lock notifications should keep the latest state per path");
+        Require(coalesced.size() == 4,
+                "Lock notifications should be coalesced by path");
 
         const auto config_file = root / "etc" / "config.json";
         const auto base_config = nlohmann::json{

@@ -314,9 +314,9 @@ void AtomicReplace(const std::filesystem::path& source,
 }
 
 void ValidatePassword(const std::string& password) {
-    if (password.size() < 12 || password.size() > 256) {
+    if (password.size() < 9 || password.size() > 256) {
         throw std::invalid_argument(
-            "Password must contain between 12 and 256 bytes");
+            "Password must contain between 9 and 256 bytes");
     }
 }
 
@@ -331,6 +331,20 @@ void ValidateUserName(const std::string& user) {
     for (const unsigned char ch : user) {
         if (ch < 0x20 || ch == 0x7f) {
             throw std::invalid_argument("Invalid username");
+        }
+    }
+}
+
+void ValidateGroupName(const std::string& group) {
+    if (group.empty() || group.size() > 128 || group == "@all" ||
+        group.find_first_of(",\r\n") != std::string::npos ||
+        std::isspace(static_cast<unsigned char>(group.front())) ||
+        std::isspace(static_cast<unsigned char>(group.back()))) {
+        throw std::invalid_argument("Invalid group name");
+    }
+    for (const unsigned char ch : group) {
+        if (ch < 0x20 || ch == 0x7f) {
+            throw std::invalid_argument("Invalid group name");
         }
     }
 }
@@ -588,6 +602,12 @@ UserAccount AuthManager::GetUserById(std::int64_t id) const {
     return account;
 }
 
+std::string AuthManager::GetGroupName(std::int64_t id) const {
+    Statement statement(database_, "SELECT name FROM dms_groups WHERE id=?");
+    statement.BindInt64(1, id);
+    return statement.StepRow() ? ColumnText(statement.get(), 0) : std::string{};
+}
+
 std::vector<std::string> AuthManager::GetGroups(std::int64_t id) const {
     Statement statement(
         database_,
@@ -609,8 +629,7 @@ void AuthManager::RecoverPermissionMutation() {
         throw std::runtime_error("Unsafe pending account ACL transaction");
     }
     const auto journal = nlohmann::json::parse(ReadFile(journal_path, 64 * 1024));
-    if (!journal.is_object() || !journal.contains("user_id") ||
-        !journal.at("user_id").is_number_integer() ||
+    if (!journal.is_object() ||
         !journal.contains("old_name") ||
         !journal.at("old_name").is_string() ||
         !journal.contains("new_name") ||
@@ -619,6 +638,17 @@ void AuthManager::RecoverPermissionMutation() {
         !journal.contains("backup") || !journal.at("backup").is_string() ||
         !journal.contains("temporary") ||
         !journal.at("temporary").is_string()) {
+        throw std::runtime_error("Malformed pending account ACL transaction");
+    }
+    const auto subject_type =
+        journal.value("subject_type", std::string("user"));
+    if (subject_type != "user" && subject_type != "group") {
+        throw std::runtime_error("Invalid ACL transaction subject type");
+    }
+    const auto subject_id_field =
+        journal.contains("subject_id") ? "subject_id" : "user_id";
+    if (!journal.contains(subject_id_field) ||
+        !journal.at(subject_id_field).is_number_integer()) {
         throw std::runtime_error("Malformed pending account ACL transaction");
     }
     const auto safe_child = [&](const std::string& name) {
@@ -639,15 +669,17 @@ void AuthManager::RecoverPermissionMutation() {
                   journal.at("new_name").get<std::string>());
     const auto source = ReadFile(backup);
     const auto desired = RewritePermissionSubject(source, old_name, new_name);
-    const auto user_id = journal.at("user_id").get<std::int64_t>();
-    const auto account = GetUserById(user_id);
-    const bool committed =
-        new_name ? account.user == *new_name : account.user.empty();
-    const bool not_committed =
-        account.user == old_name;
+    const auto subject_id =
+        journal.at(subject_id_field).get<std::int64_t>();
+    const auto current_name = subject_type == "group"
+                                  ? GetGroupName(subject_id)
+                                  : GetUserById(subject_id).user;
+    const bool committed = new_name ? current_name == *new_name
+                                    : current_name.empty();
+    const bool not_committed = current_name == old_name;
     if (!committed && !not_committed) {
         throw std::runtime_error(
-            "Account ACL transaction does not match the database state");
+            "ACL transaction does not match the database state");
     }
     const auto target_content = committed ? desired : source;
     const auto current = ReadFile(permissions_file_);
@@ -663,10 +695,10 @@ void AuthManager::RecoverPermissionMutation() {
     std::filesystem::remove(journal_path, ignored);
     SyncDirectory(journal_path.parent_path());
     if (committed) {
-        std::cerr << "Recovered completed account ACL transaction for "
+        std::cerr << "Recovered completed ACL transaction for "
                   << old_name << '\n';
     } else {
-        std::cerr << "Rolled back interrupted account ACL transaction for "
+        std::cerr << "Rolled back interrupted ACL transaction for "
                   << old_name << '\n';
     }
 }
@@ -674,7 +706,7 @@ void AuthManager::RecoverPermissionMutation() {
 bool AuthManager::PreparePermissionMutation(
     const std::string& old_name,
     const std::optional<std::string>& new_name,
-    std::int64_t user_id) {
+    std::int64_t subject_id, bool group_subject) {
     const auto journal_path =
         permissions_file_.parent_path() / "user-acl-transaction.json";
     if (std::filesystem::exists(journal_path)) {
@@ -688,18 +720,34 @@ bool AuthManager::PreparePermissionMutation(
         throw std::runtime_error("Permissions file is missing or unsafe");
     }
     const auto source = ReadFile(permissions_file_);
+    CsvPermissionProvider permission_file(permissions_file_);
+    (void)permission_file.ReadAdminSnapshot();
     if (new_name) {
-        Statement group_collision(
-            database_, "SELECT 1 FROM dms_groups WHERE name=? LIMIT 1");
-        group_collision.BindText(1, *new_name);
-        if (group_collision.StepRow()) {
+        Statement collision(
+            database_, group_subject
+                           ? "SELECT 1 FROM users WHERE username=? LIMIT 1"
+                           : "SELECT 1 FROM dms_groups WHERE name=? LIMIT 1");
+        collision.BindText(1, *new_name);
+        if (collision.StepRow()) {
             throw std::invalid_argument(
-                "The new username conflicts with an existing group name");
+                group_subject
+                    ? "The new group name conflicts with an existing username"
+                    : "The new username conflicts with an existing group name");
         }
     }
 
     const auto changed =
         RewritePermissionSubject(source, old_name, new_name);
+    if (group_subject) {
+        Statement user_collision(
+            database_, "SELECT 1 FROM users WHERE username=? LIMIT 1");
+        user_collision.BindText(1, old_name);
+        if (user_collision.StepRow() && changed != source) {
+            throw std::domain_error(
+                "Group ACL subject also matches a username; resolve the "
+                "ambiguous ACL before renaming the group");
+        }
+    }
     if (new_name) {
         const auto target_rules =
             RewritePermissionSubject(source, *new_name, std::nullopt);
@@ -713,7 +761,7 @@ bool AuthManager::PreparePermissionMutation(
     Statement group_collision(
         database_, "SELECT 1 FROM dms_groups WHERE name=? LIMIT 1");
     group_collision.BindText(1, old_name);
-    if (group_collision.StepRow()) {
+    if (!group_subject && group_collision.StepRow()) {
         throw std::invalid_argument(
             "User name matches a group with ACL rules; rename/delete is unsafe");
     }
@@ -728,7 +776,8 @@ bool AuthManager::PreparePermissionMutation(
     try {
         WritePrivateFile(temporary, changed, true);
         const nlohmann::json journal{
-            {"user_id", user_id},
+            {"subject_type", group_subject ? "group" : "user"},
+            {"subject_id", subject_id},
             {"old_name", old_name},
             {"new_name", new_name ? nlohmann::json(*new_name)
                                   : nlohmann::json(nullptr)},
@@ -875,6 +924,22 @@ std::vector<std::string> AuthManager::Groups() const {
     return groups;
 }
 
+std::vector<GroupAccount> AuthManager::ListGroupAccounts() const {
+    std::lock_guard lock(mutex_);
+    Statement statement(
+        database_,
+        "SELECT g.id,g.name,COUNT(ug.user_id) FROM dms_groups g "
+        "LEFT JOIN user_groups ug ON ug.group_id=g.id "
+        "GROUP BY g.id,g.name ORDER BY g.name COLLATE BINARY");
+    std::vector<GroupAccount> groups;
+    while (statement.StepRow()) {
+        groups.push_back({sqlite3_column_int64(statement.get(), 0),
+                          ColumnText(statement.get(), 1),
+                          sqlite3_column_int64(statement.get(), 2)});
+    }
+    return groups;
+}
+
 void AuthManager::SyncPermissionGroups(
     const std::vector<std::string>& objects) {
     std::lock_guard lock(mutex_);
@@ -894,6 +959,114 @@ void AuthManager::SyncPermissionGroups(
             database_, "INSERT OR IGNORE INTO dms_groups(name) VALUES(?)");
         insert_group.BindText(1, object);
         insert_group.StepDone();
+    }
+    transaction.Commit();
+}
+
+std::int64_t AuthManager::CreateGroup(const std::string& name) {
+    ValidateGroupName(name);
+    std::lock_guard lock(mutex_);
+    if (std::filesystem::exists(
+            permissions_file_.parent_path() / "user-acl-transaction.json")) {
+        throw std::runtime_error("Account ACL transaction requires recovery");
+    }
+    Statement user_collision(
+        database_, "SELECT 1 FROM users WHERE username=? LIMIT 1");
+    user_collision.BindText(1, name);
+    if (user_collision.StepRow()) {
+        throw std::domain_error("Group name conflicts with an existing user");
+    }
+    Statement group_collision(
+        database_, "SELECT 1 FROM dms_groups WHERE name=? LIMIT 1");
+    group_collision.BindText(1, name);
+    if (group_collision.StepRow()) throw std::domain_error("Group already exists");
+
+    Transaction transaction(database_);
+    Statement insert(database_, "INSERT INTO dms_groups(name) VALUES(?)");
+    insert.BindText(1, name);
+    insert.StepDone();
+    const auto id = sqlite3_last_insert_rowid(database_);
+    transaction.Commit();
+    return id;
+}
+
+void AuthManager::RenameGroup(std::int64_t id, const std::string& name) {
+    ValidateGroupName(name);
+    std::lock_guard lock(mutex_);
+    if (std::filesystem::exists(
+            permissions_file_.parent_path() / "user-acl-transaction.json")) {
+        throw std::runtime_error("Account ACL transaction requires recovery");
+    }
+    const auto old_name = GetGroupName(id);
+    if (old_name.empty()) throw std::domain_error("Group not found");
+    if (old_name == name) return;
+
+    Statement user_collision(
+        database_, "SELECT 1 FROM users WHERE username=? LIMIT 1");
+    user_collision.BindText(1, name);
+    if (user_collision.StepRow()) {
+        throw std::domain_error("Group name conflicts with an existing user");
+    }
+    Statement group_collision(
+        database_, "SELECT 1 FROM dms_groups WHERE name=? AND id<>? LIMIT 1");
+    group_collision.BindText(1, name);
+    group_collision.BindInt64(2, id);
+    if (group_collision.StepRow()) throw std::domain_error("Group already exists");
+
+    const bool acl_mutation =
+        PreparePermissionMutation(old_name, name, id, true);
+    try {
+        Transaction transaction(database_);
+        Statement update(database_, "UPDATE dms_groups SET name=? WHERE id=?");
+        update.BindText(1, name);
+        update.BindInt64(2, id);
+        update.StepDone();
+        if (sqlite3_changes(database_) != 1) {
+            throw std::domain_error("Group not found");
+        }
+        transaction.Commit();
+        if (acl_mutation) FinishPermissionMutation();
+    } catch (...) {
+        const auto failure = std::current_exception();
+        if (acl_mutation &&
+            std::filesystem::exists(permissions_file_.parent_path() /
+                                    "user-acl-transaction.json")) {
+            RecoverPermissionMutation();
+            if (GetGroupName(id) == name) return;
+        }
+        std::rethrow_exception(failure);
+    }
+}
+
+void AuthManager::DeleteGroup(std::int64_t id) {
+    std::lock_guard lock(mutex_);
+    if (std::filesystem::exists(
+            permissions_file_.parent_path() / "user-acl-transaction.json")) {
+        throw std::runtime_error("Account ACL transaction requires recovery");
+    }
+    const auto name = GetGroupName(id);
+    if (name.empty()) throw std::domain_error("Group not found");
+    Statement members(
+        database_, "SELECT COUNT(*) FROM user_groups WHERE group_id=?");
+    members.BindInt64(1, id);
+    if (!members.StepRow() || sqlite3_column_int64(members.get(), 0) != 0) {
+        throw std::domain_error("Group still has members");
+    }
+
+    CsvPermissionProvider permission_file(permissions_file_);
+    (void)permission_file.ReadAdminSnapshot();
+    const auto source = ReadFile(permissions_file_);
+    if (RewritePermissionSubject(source, name, std::nullopt) != source) {
+        throw std::domain_error(
+            "Group still has permission rules; remove them before deleting");
+    }
+
+    Transaction transaction(database_);
+    Statement remove(database_, "DELETE FROM dms_groups WHERE id=?");
+    remove.BindInt64(1, id);
+    remove.StepDone();
+    if (sqlite3_changes(database_) != 1) {
+        throw std::domain_error("Group not found");
     }
     transaction.Commit();
 }

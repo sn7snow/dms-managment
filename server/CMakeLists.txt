@@ -70,6 +70,11 @@ if(BUILD_TESTING)
     target_link_libraries(dms-core-tests PRIVATE dms_core)
     add_test(NAME dms-core-tests COMMAND dms-core-tests)
     add_test(
+        NAME dms-static-check
+        COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/static_check.py"
+    )
+    add_test(
         NAME dms-e2e
         COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/e2e.sh"
                 "$<TARGET_FILE:dms-server>"

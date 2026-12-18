@@ -27,11 +27,13 @@ endif()
 qt_add_executable(dms-qt-client
     src/main.cpp
     src/main_window_files.cpp
+    src/main_window_group_management.cpp
     src/main_window.hpp
     src/main_window_internal.h
     src/main_window_menu.cpp
     src/main_window_network.cpp
     src/main_window_notifications.cpp
+    src/main_window_permission_management.cpp
     src/main_window_session.cpp
     src/main_window_tree.cpp
     src/main_window_user_management.cpp

@@ -9,6 +9,8 @@ MainWindow::MainWindow(QWidget* parent)
       connect_button_(new QPushButton(tr("连接并登录"), this)),
       refresh_button_(new QPushButton(tr("刷新"), this)),
       user_management_button_(new QPushButton(tr("用户管理"), this)),
+      group_management_button_(new QPushButton(tr("组管理"), this)),
+      permissions_button_(new QPushButton(tr("权限"), this)),
       open_button_(new QPushButton(tr("打开"), this)),
       save_button_(new QPushButton(tr("上传本地文件"), this)),
       status_label_(new QLabel(tr("未连接"), this)),
@@ -38,6 +40,8 @@ MainWindow::MainWindow(QWidget* parent)
     connect_button_->setEnabled(has_connection_config);
     refresh_button_->setEnabled(false);
     user_management_button_->setEnabled(false);
+    group_management_button_->setEnabled(false);
+    permissions_button_->setEnabled(false);
     release_all_button_ = new QPushButton(tr("RAs"), this);
     release_all_button_->setEnabled(false);
     open_button_->setEnabled(false);
@@ -52,6 +56,8 @@ MainWindow::MainWindow(QWidget* parent)
     action_layout->addWidget(connect_button_);
     action_layout->addWidget(refresh_button_);
     action_layout->addWidget(user_management_button_);
+    action_layout->addWidget(group_management_button_);
+    action_layout->addWidget(permissions_button_);
 
     tree_->setColumnCount(9);
     tree_->setHeaderLabels({
@@ -141,6 +147,10 @@ MainWindow::MainWindow(QWidget* parent)
             this, &MainWindow::refreshTree);
     connect(user_management_button_, &QPushButton::clicked,
             this, &MainWindow::showUserManagement);
+    connect(group_management_button_, &QPushButton::clicked,
+            this, &MainWindow::showGroupManagement);
+    connect(permissions_button_, &QPushButton::clicked,
+            this, &MainWindow::showPermissionManagement);
     connect(release_all_button_, &QPushButton::clicked,
             this, &MainWindow::releaseAllServerLocks);
     connect(open_button_, &QPushButton::clicked,
@@ -268,6 +278,8 @@ void MainWindow::connectToServer() {
                     connect_button_->setEnabled(true);
                     refresh_button_->setEnabled(true);
                     user_management_button_->setEnabled(is_admin_);
+                    group_management_button_->setEnabled(is_admin_);
+                    permissions_button_->setEnabled(is_admin_);
                     release_all_button_->setEnabled(true);
                     status_label_->setText(tr("已连接：%1").arg(username_));
                     refreshTree();
@@ -363,6 +375,8 @@ void MainWindow::logout() {
     connect_button_->setEnabled(true);
     refresh_button_->setEnabled(false);
     user_management_button_->setEnabled(false);
+    group_management_button_->setEnabled(false);
+    permissions_button_->setEnabled(false);
     release_all_button_->setEnabled(false);
     open_button_->setEnabled(false);
     save_button_->setEnabled(false);

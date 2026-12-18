@@ -63,6 +63,8 @@ private:
     void connectToServer();
     void logout();
     void showUserManagement();
+    void showGroupManagement();
+    void showPermissionManagement();
     void refreshTree();
     void loadChildren(QTreeWidgetItem* parent);
     void addNode(QTreeWidgetItem* parent, const QJsonObject& node);
@@ -116,6 +118,8 @@ private:
     QPushButton* connect_button_;
     QPushButton* refresh_button_;
     QPushButton* user_management_button_;
+    QPushButton* group_management_button_;
+    QPushButton* permissions_button_;
     QPushButton* open_button_;
     QPushButton* save_button_;
     QPushButton* release_all_button_;

@@ -3,6 +3,7 @@
 
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
@@ -52,9 +53,19 @@ public:
         SaveMode save_mode = SaveMode::OVERWRITE_LAST;
     };
 
+    struct AdminSnapshot {
+        std::vector<Rule> rules;
+        std::string revision;
+    };
+
+    AdminSnapshot ReadAdminSnapshot() const;
+    AdminSnapshot ReplaceAdminRules(const std::string& expected_revision,
+                                    const std::vector<Rule>& rules);
+
 private:
     std::filesystem::path file_;
     mutable std::shared_mutex mutex_;
+    mutable std::mutex admin_mutex_;
     std::unordered_map<
         std::string,
         std::unordered_map<std::string, std::vector<Rule>>> rules_by_object_;

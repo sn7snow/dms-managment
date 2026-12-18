@@ -27,6 +27,9 @@ void MainWindow::pollNotifications() {
                         if (type == "message") {
                             notification_queue_.enqueue(
                                 message.value("text").toString());
+                            while (notification_queue_.size() > 3) {
+                                notification_queue_.dequeue();
+                            }
                         } else if (type == "lock") {
                             setItemLockState(
                                 message.value("path").toString(),

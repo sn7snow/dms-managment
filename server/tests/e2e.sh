@@ -106,6 +106,88 @@ token=$("$python" -c \
     'import json,sys; print(json.load(sys.stdin)["token"])' <<<"$login_response")
 auth_header="Authorization: Bearer $token"
 
+short_password_status=$("$curl" --silent --output /dev/null \
+    --write-out '%{http_code}' -X POST \
+    -H "$auth_header" -H 'Content-Type: application/json' \
+    --data '{"username":"short-password-test","password":"12345678","groups":[],"admin":false}' \
+    "$base_url/api/admin/users")
+[[ "$short_password_status" == 400 ]] || {
+    echo "An eight-byte password returned HTTP $short_password_status" >&2
+    exit 1
+}
+
+sql_payloads=(
+    "' OR 1=1 --"
+    '"; DROP TABLE users; --'
+    "single' and \"double\" quotes"
+    'back\slash'
+    '组-雪-é'
+)
+for index in "${!sql_payloads[@]}"; do
+    payload=${sql_payloads[$index]}
+    group_name="payload-group-${index}-${payload}"
+    user_name="payload-user-${index}-${payload}"
+    renamed_group="renamed-group-${index}-${payload}"
+    renamed_user="renamed-user-${index}-${payload}"
+
+    group_body=$("$python" -c \
+        'import json,sys; print(json.dumps({"name":sys.argv[1]}, ensure_ascii=False))' \
+        "$group_name")
+    group_response=$("$curl" --fail --silent --show-error -X POST \
+        -H "$auth_header" -H 'Content-Type: application/json' \
+        --data "$group_body" "$base_url/api/admin/groups")
+    payload_group_id=$("$python" -c \
+        'import json,sys; print(json.load(sys.stdin)["id"])' \
+        <<<"$group_response")
+
+    user_body=$("$python" -c \
+        'import json,sys; print(json.dumps({"username":sys.argv[1],"password":"123456789","groups":[sys.argv[2]],"admin":False}, ensure_ascii=False))' \
+        "$user_name" "$group_name")
+    user_response=$("$curl" --fail --silent --show-error -X POST \
+        -H "$auth_header" -H 'Content-Type: application/json' \
+        --data "$user_body" "$base_url/api/admin/users")
+    payload_user_id=$("$python" -c \
+        'import json,sys; print(json.load(sys.stdin)["id"])' \
+        <<<"$user_response")
+
+    renamed_group_body=$("$python" -c \
+        'import json,sys; print(json.dumps({"name":sys.argv[1]}, ensure_ascii=False))' \
+        "$renamed_group")
+    "$curl" --fail --silent --show-error -X PUT \
+        -H "$auth_header" -H 'Content-Type: application/json' \
+        --data "$renamed_group_body" \
+        "$base_url/api/admin/groups/$payload_group_id" >/dev/null
+    renamed_user_body=$("$python" -c \
+        'import json,sys; print(json.dumps({"username":sys.argv[1],"groups":[sys.argv[2]],"admin":False,"enabled":True}, ensure_ascii=False))' \
+        "$renamed_user" "$renamed_group")
+    "$curl" --fail --silent --show-error -X PUT \
+        -H "$auth_header" -H 'Content-Type: application/json' \
+        --data "$renamed_user_body" \
+        "$base_url/api/admin/users/$payload_user_id" >/dev/null
+
+    payload_users=$("$curl" --fail --silent --show-error \
+        -H "$auth_header" "$base_url/api/admin/users")
+    "$python" -c \
+        'import json,sys; users=json.loads(sys.argv[3])["users"]; user=next(u for u in users if u["username"]==sys.argv[1]); assert user["groups"]==[sys.argv[2]] and any(u["username"]=="qa" for u in users)' \
+        "$renamed_user" "$renamed_group" "$payload_users"
+
+    payload_login_body=$("$python" -c \
+        'import json,sys; print(json.dumps({"user":sys.argv[1],"pass":"123456789"}, ensure_ascii=False))' \
+        "$renamed_user")
+    payload_login=$("$curl" --fail --silent --show-error \
+        -H 'Content-Type: application/json' --data "$payload_login_body" \
+        "$base_url/api/login")
+    "$python" -c \
+        'import json,sys; result=json.loads(sys.argv[2]); assert result["user"]==sys.argv[1] and not result["is_admin"]' \
+        "$renamed_user" "$payload_login"
+    "$curl" --fail --silent --show-error -X DELETE \
+        -H "$auth_header" \
+        "$base_url/api/admin/users/$payload_user_id" >/dev/null
+    "$curl" --fail --silent --show-error -X DELETE \
+        -H "$auth_header" \
+        "$base_url/api/admin/groups/$payload_group_id" >/dev/null
+done
+
 admin_users=$("$curl" --fail --silent --show-error \
     -H "$auth_header" "$base_url/api/admin/users")
 "$python" -c \
@@ -117,9 +199,16 @@ groups=$("$curl" --fail --silent --show-error \
     'import json,sys; assert "qa" in json.load(sys.stdin)["groups"]' \
     <<<"$groups"
 
+created_group=$("$curl" --fail --silent --show-error \
+    -H "$auth_header" -H 'Content-Type: application/json' \
+    --data '{"name":"engineering"}' \
+    "$base_url/api/admin/groups")
+engineering_group_id=$("$python" -c \
+    'import json,sys; print(json.load(sys.stdin)["id"])' <<<"$created_group")
+
 created=$("$curl" --fail --silent --show-error \
     -H "$auth_header" -H 'Content-Type: application/json' \
-    --data '{"username":"newuser","password":"initial-strong-password","groups":["qa"],"admin":false}' \
+    --data '{"username":"newuser","password":"initial-strong-password","groups":["engineering"],"admin":false}' \
     "$base_url/api/admin/users")
 new_user_id=$("$python" -c \
     'import json,sys; print(json.load(sys.stdin)["id"])' <<<"$created")
@@ -137,6 +226,86 @@ admin_status=$("$curl" --silent --output /dev/null --write-out '%{http_code}' \
     echo "Non-admin user management request returned HTTP $admin_status" >&2
     exit 1
 }
+non_admin_permissions_status=$("$curl" --silent --output /dev/null \
+    --write-out '%{http_code}' -H "Authorization: Bearer $non_admin_token" \
+    "$base_url/api/admin/permissions")
+[[ "$non_admin_permissions_status" == 403 ]] || {
+    echo "Non-admin permission management request returned HTTP $non_admin_permissions_status" >&2
+    exit 1
+}
+
+"$python" - "$data_dir/etc/permissions.csv" <<'PY'
+import pathlib
+import sys
+
+path = pathlib.Path(sys.argv[1])
+with path.open("a", encoding="utf-8") as permissions:
+    permissions.write("/new/,engineering,1,0,0,0,0,0,0,0\n")
+PY
+"$curl" --fail --silent --show-error -X POST \
+    -H "X-DMS-Refresh-Token: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
+    "$base_url/api/internal/refresh" >/dev/null
+managed_groups=$("$curl" --fail --silent --show-error \
+    -H "$auth_header" "$base_url/api/admin/group-management")
+"$python" -c \
+    'import json,sys; g=next(g for g in json.load(sys.stdin)["groups"] if g["name"]=="engineering"); assert g["member_count"]==1 and g["has_acl"]' \
+    <<<"$managed_groups"
+"$curl" --fail --silent --show-error -X PUT \
+    -H "$auth_header" -H 'Content-Type: application/json' \
+    --data '{"name":"engineering-renamed"}' \
+    "$base_url/api/admin/groups/$engineering_group_id" >/dev/null
+grep -q '^/new/,engineering-renamed,1,0,0,0,0,0,0,0$' \
+    "$data_dir/etc/permissions.csv"
+updated_users=$("$curl" --fail --silent --show-error \
+    -H "$auth_header" "$base_url/api/admin/users")
+"$python" -c \
+    'import json,sys; u=next(u for u in json.load(sys.stdin)["users"] if u["username"]=="newuser"); assert u["groups"]==["engineering-renamed"]' \
+    <<<"$updated_users"
+used_group_delete_status=$("$curl" --silent --output /dev/null \
+    --write-out '%{http_code}' -X DELETE -H "$auth_header" \
+    "$base_url/api/admin/groups/$engineering_group_id")
+[[ "$used_group_delete_status" == 409 ]] || {
+    echo "Deleting a group with members or ACL returned HTTP $used_group_delete_status" >&2
+    exit 1
+}
+
+permission_snapshot=$("$curl" --fail --silent --show-error \
+    -H "$auth_header" "$base_url/api/admin/permissions")
+permission_update=$("$python" - "$permission_snapshot" <<'PY'
+import json
+import sys
+
+snapshot = json.loads(sys.argv[1])
+assert snapshot["rules"] and len(snapshot["revision"]) == 64
+snapshot["rules"] = [
+    rule for rule in snapshot["rules"]
+    if rule["object"] != "engineering-renamed"
+]
+print(json.dumps({
+    "revision": snapshot["revision"],
+    "rules": snapshot["rules"],
+}, separators=(",", ":")))
+PY
+)
+"$curl" --fail --silent --show-error -X PUT \
+    -H "$auth_header" -H 'Content-Type: application/json' \
+    --data "$permission_update" \
+    "$base_url/api/admin/permissions" >/dev/null
+stale_permission_status=$("$curl" --silent --output /dev/null \
+    --write-out '%{http_code}' -X PUT -H "$auth_header" \
+    -H 'Content-Type: application/json' --data "$permission_update" \
+    "$base_url/api/admin/permissions")
+[[ "$stale_permission_status" == 409 ]] || {
+    echo "Stale permission update returned HTTP $stale_permission_status" >&2
+    exit 1
+}
+"$curl" --fail --silent --show-error -X PUT \
+    -H "$auth_header" -H 'Content-Type: application/json' \
+    --data '{"username":"newuser","groups":[],"admin":false,"enabled":true}' \
+    "$base_url/api/admin/users/$new_user_id" >/dev/null
+"$curl" --fail --silent --show-error -X DELETE \
+    -H "$auth_header" "$base_url/api/admin/groups/$engineering_group_id" \
+    >/dev/null
 
 alice_id=$("$python" -c \
     'import json,sys; print(next(u["id"] for u in json.load(sys.stdin)["users"] if u["username"]=="alice"))' \

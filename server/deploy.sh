@@ -44,6 +44,18 @@ for filename in permissions.csv upload-allowlist.txt upload-denylist.txt; do
         die "required policy file missing or symbolic link: $INSTALL_ROOT/etc/$filename"
 done
 
+for filename in \
+    permissions-admin-backup.csv \
+    .permissions-admin-backup.tmp \
+    .permissions-admin-update.tmp; do
+    path="$INSTALL_ROOT/etc/$filename"
+    [[ ! -L "$path" ]] || die "refusing symbolic permission state file: $path"
+    if [[ -e "$path" ]]; then
+        [[ -f "$path" ]] ||
+            die "permission state path is not a regular file: $path"
+    fi
+done
+
 tls_file_count=0
 for filename in server.crt server.key ca.crt; do
     tls_file="$TLS_INSTALL_DIR/$filename"
@@ -176,13 +188,16 @@ for path in \
     "$INSTALL_ROOT/etc/users.sqlite-journal" \
     "$INSTALL_ROOT/etc/users.sqlite.migrated" \
     "$INSTALL_ROOT/etc/users.sqlite.migrated.tmp."* \
+    "$INSTALL_ROOT/etc/permissions-admin-backup.csv" \
+    "$INSTALL_ROOT/etc/.permissions-admin-backup.tmp" \
+    "$INSTALL_ROOT/etc/.permissions-admin-update.tmp" \
     "$INSTALL_ROOT/etc/user-acl-transaction.json" \
     "$INSTALL_ROOT/etc/user-acl-backup-"*.csv \
     "$INSTALL_ROOT/etc/user-acl-temporary-"*.csv \
     "$INSTALL_ROOT/etc/user-acl-recovery-"*; do
     [[ -e "$path" || -L "$path" ]] || continue
-    [[ ! -L "$path" ]] || die "refusing symbolic account state file: $path"
-    [[ -f "$path" ]] || die "account state path is not a regular file: $path"
+    [[ ! -L "$path" ]] || die "refusing symbolic protected runtime file: $path"
+    [[ -f "$path" ]] || die "protected runtime path is not a regular file: $path"
     chown "$USER_NAME:$GROUP_NAME" "$path"
     chmod 0600 "$path"
 done

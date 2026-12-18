@@ -1,6 +1,6 @@
 # Drawing File Management System 产品说明
 
-当前版本：**v2.3.0**。版本历史和版本功能概览见 [version.md](./version.md)。
+当前版本：**v2.3.1**。版本历史和版本功能概览见 [version.md](./version.md)。
 
 ## 1. 产品概述
 
@@ -95,13 +95,13 @@ SQLite 使用以下关系：
 | `dms_groups` | 组 ID 和组名 |
 | `user_groups` | 用户与组的多对多成员关系 |
 
-用户可以属于多个组，文件访问权限仍由 `permissions.csv` 决定。`admin` 只允许访问客户端的用户管理功能，不会绕过文件 ACL，也不会授权编辑删除审批队列。
+用户可以属于多个组，文件访问权限仍由 `permissions.csv` 决定。`admin` 允许访问客户端的用户、组和权限管理功能，但不会绕过文件 ACL，也不会授权编辑删除审批队列。
 
 #### 首次升级与数据库文件
 
 首次启动 v2.3.0 时，服务会将旧版 `config.json` 中的用户、密码哈希、所属组和管理员标志导入 SQLite；同时核对权限 CSV 中的 ACL 主体，为可识别的组名建立组记录。首次迁移成功后，`config.json` 的 `users` 字段只作为旧配置留存，不再是在线账户的权威来源；之后新增、删除或修改用户都通过客户端完成。迁移状态记录在 `/opt/dms/etc/users.sqlite.migrated` 中，防止数据库丢失后自动从旧配置复活已删除账户。
 
-`users.sqlite`、迁移标记、账户 ACL 变更事务文件及其备份都应由服务账号拥有且不可被其他用户读写。部署脚本会收紧 `/opt/dms/etc` 目录和已存在数据库/标记的权限；服务创建的新数据库文件使用仅属主可读写的权限。**备份时将 SQLite 数据库、迁移标记和 `permissions.csv` 作为一组保存**，并限制备份访问。运行服务时不要直接编辑 SQLite 文件。
+`users.sqlite`、迁移标记、用户/组 ACL 变更事务文件及其备份都应由服务账号拥有且不可被其他用户读写。部署脚本会收紧 `/opt/dms/etc` 目录和已存在数据库/标记的权限；服务创建的新数据库文件使用仅属主可读写的权限。**备份时将 SQLite 数据库、迁移标记和 `permissions.csv` 作为一组保存**，并限制备份访问。运行服务时不要直接编辑 SQLite 文件。
 
 如果数据库缺失但迁移标记仍在，服务会拒绝启动，而不会把旧 `config.json` 账户重新导入。请停止服务后恢复一致的数据库、标记和权限 CSV 备份；如果数据库损坏或迁移被中断，不要直接删除标记来绕过检查，应先保全数据并核对备份。
 
@@ -109,13 +109,14 @@ SQLite 使用以下关系：
 
 管理员登录后，点击主窗口“刷新”后面的“用户管理”按钮，可新增、删除、改名、改组、重置密码以及停用/启用用户。每次账户变更都会撤销目标用户的现有会话并释放其文件锁；目标用户需要重新登录。用户管理 API 在服务端重新检查管理员身份，按钮的隐藏/禁用不是授权边界。
 
-- 新账户和重置密码要求至少 12 字节、最多 256 字节；密码经 API 请求发送到服务端计算 PBKDF2 哈希，不进入审计日志。远程连接必须使用 TLS。
+- 新账户和重置密码要求至少 9 字节、最多 256 字节；密码经 API 请求发送到服务端计算 PBKDF2 哈希，不进入审计日志。远程连接必须使用 TLS。
 - 管理员不能在这个管理窗口修改或删除自己的账户；必须由另一位管理员操作。
 - 系统始终拒绝删除、停用或降级最后一位启用管理员。部署时应至少保留一位可用管理员。
 - 用户名不能重复，也不能再次使用已经删除或改名释放的旧用户名，避免遗留 ACL 被重新激活。
-- 组成员关系可在管理窗口中调整，但只可选已有组。本版不提供组本身的新增、删除或改名界面；相关功能留待后续版本。
+- 用户管理窗口可调整用户的组成员关系；组本身通过主窗口的“组管理”按钮新增、改名或删除。组 ID 稳定，改名会保留所有成员，并同步修改权限表中精确匹配的组 ACL 主体。若组名同时也是用户名且存在同名 ACL，服务会拒绝改名，因为 CSV 无法区分该规则原本属于用户还是组。
+- 删除组只允许在该组没有成员、且 `permissions.csv` 没有该组规则时进行。不会静默移除成员或授权规则；需要先在用户管理/权限窗口中处理引用。新建组本身不会授予文件访问权限。
 
-改名时，如果 `permissions.csv` 有精确匹配的用户主体行，服务会保留权限位并同步改名；删除用户时会删除其精确匹配的个人 ACL 行，防止同名新账户继承旧授权。涉及权限文件变更时，服务会先在 `/opt/dms/etc` 留下受限权限的权限文件备份，并使用事务记录支持中断恢复。如果用户名同时作为一个组名并出现在 ACL 中，或新用户名已有 ACL 规则，服务会拒绝该改名/删除请求，避免误改组授权或意外合并权限；请先由系统操作者审查 ACL 主体冲突。
+改名时，如果 `permissions.csv` 有精确匹配的用户主体行，服务会保留权限位并同步改名；删除用户时会删除其精确匹配的个人 ACL 行，防止同名新账户继承旧授权。组改名也会保留原组 ACL 的权限位并同步改名。涉及权限文件变更时，服务会先在 `/opt/dms/etc` 留下受限权限的权限文件备份，并使用事务记录支持中断恢复。如果用户名同时作为一个组名并出现在 ACL 中，或新用户名已有 ACL 规则，服务会拒绝该改名/删除请求，避免误改组授权或意外合并权限；请先由系统操作者审查 ACL 主体冲突。
 
 组名来自现有成员关系和权限 CSV 中可识别的组主体；服务在权限文件重新加载时同步加入新出现的组名，但不会自动删除组。权限 CSV 的主体字段没有独立的“用户/组”类型标记，因此迁移时无法消除同名歧义。不要让用户名和组名重名；变更前核对相关 ACL。
 
@@ -138,6 +139,12 @@ SQLite 使用以下关系：
 
 权限值为 `1` 授权，`0` 不授权。旧的 8/9 列规则仍可读取；缺少的上传或重命名位默认拒绝。路径规则沿父目录继承；同一对象以最具体匹配路径为准；同一优先级以及用户所属多个组的授权按并集计算。由于规则采用授权并集，`@all` 的授权会与用户/组授权相加；不要把 `@all` 的写/上传/重命名授权用于需要组隔离的目录。
 
+管理员登录后可点击主窗口“权限”按钮查看和编辑规则；可新增、编辑、删除多条规则后统一保存。权限管理 API 会在服务端校验每个字段、路径和主体；客户端不直接读写服务器文件。当前规则数据仍以 `/opt/dms/etc/permissions.csv` 为唯一权威来源，**不会迁入 SQLite**。SQLite 只保存账户、组及成员关系。
+
+保存操作使用读取时返回的 SHA-256 文件版本号；若另一个管理员或系统操作者已经修改 CSV，旧版本提交会被拒绝，需刷新后重新编辑。保存前服务端严格解析完整文件；存在无效行时拒绝保存，避免静默丢弃坏行。有效变更会先保留一份权限受限的 `/opt/dms/etc/permissions-admin-backup.csv`，再原子替换 CSV 并重新加载；备份为最近一次更新前的版本。旧的 8/9 列行在界面中按缺失位拒绝处理，保存时会规范化成 10 列，权限含义不变。
+
+权限按并集计算，没有“拒绝规则覆盖其他允许规则”的语义。为 `@all` 或组新增允许位可能扩大多个用户的权限；界面会对 `@all` 授权显示额外确认。请在保存前核对路径继承、对象及所有权限位。权限管理不会给管理员额外的文件访问权。
+
 保存策略只在用户有写权限并保存已打开文件时生效。多组或用户规则的写授权按并集合并；若任一匹配的写授权配置为 `1`，保存时新增版本，否则覆盖当前最新版本。首次保存仍会建立 `rev_1`。
 
 建议对组目录明确加入 `@all` 的全拒绝行，再为该目录的组和成员添加允许行。例如：
@@ -153,7 +160,7 @@ SQLite 使用以下关系：
 
 ### 4.3 管理员权限说明
 
-SQLite 中 `users.is_admin=1` 的启用账户可以使用用户管理 API；其他账户即使直接构造请求也会由服务端拒绝。管理员角色不提供文件操作特权，文件浏览、下载、上传、编辑和删除仍按 `permissions.csv` 检查。目录删除审批队列仍由受信任的系统操作者维护，不开放给 Qt 用户管理功能。
+SQLite 中 `users.is_admin=1` 的启用账户可以使用用户、组和权限管理 API；其他账户即使直接构造请求也会由服务端拒绝。管理员角色不提供文件操作特权，文件浏览、下载、上传、编辑和删除仍按 `permissions.csv` 检查。目录删除审批队列仍由受信任的系统操作者维护，不开放给 Qt 管理窗口。
 
 ## 5. 连接配置与 IP/端口变更
 
@@ -161,7 +168,7 @@ SQLite 中 `users.is_admin=1` 的启用账户可以使用用户管理 API；其�
 
 连接参数保存在英文命名的 JSON 文件 `server-connection.json`：
 
-- 项目模板：[`etc/server-connection.json`](./etc/server-connection.json)
+- 项目模板：[`server/etc/server-connection.json`](./server/etc/server-connection.json)
 - Linux 部署目录：`/opt/dms/etc/server-connection.json`
 - Windows Qt 客户端：将该文件复制到 `dms-qt-client.exe` 同一目录。CMake 构建时也会把模板复制到构建输出目录。
 
@@ -234,7 +241,7 @@ sudo systemctl restart dms-server.service
 sudo systemctl status dms-server.service
 ```
 
-配置文件应仅允许系统操作者修改，并确保服务账号有读取权限。项目模板位于 [`etc/upload-allowlist.txt`](./etc/upload-allowlist.txt) 和 [`etc/upload-denylist.txt`](./etc/upload-denylist.txt)；首次部署时将它们复制到 `/opt/dms/etc/`，不要在升级时覆盖已有的现场策略。
+配置文件应仅允许系统操作者修改，并确保服务账号有读取权限。项目模板位于 [`server/etc/upload-allowlist.txt`](./server/etc/upload-allowlist.txt) 和 [`server/etc/upload-denylist.txt`](./server/etc/upload-denylist.txt)；首次部署时将它们复制到 `/opt/dms/etc/`，不要在升级时覆盖已有的现场策略。
 
 ### 5.4 Cron、内部刷新和 CA 信任
 
@@ -314,7 +321,13 @@ CA 证书是公钥证书，可以分发给客户端；服务端私钥必须保�
 | `PUT /api/admin/users/{id}` | 管理员改名、改组、变更管理员或启用状态 |
 | `POST /api/admin/users/{id}/password` | 管理员重置其他用户密码并撤销其会话 |
 | `DELETE /api/admin/users/{id}` | 管理员删除其他用户及精确匹配的个人 ACL |
-| `GET /api/admin/groups` | 管理员读取可分配的组名；本版不提供组增删改 |
+| `GET /api/admin/groups` | 管理员读取可分配的组名 |
+| `GET /api/admin/group-management` | 管理员读取组 ID、成员数及是否有 ACL 引用 |
+| `POST /api/admin/groups` | 管理员创建组 |
+| `PUT /api/admin/groups/{id}` | 管理员改名并同步精确匹配的组 ACL 主体 |
+| `DELETE /api/admin/groups/{id}` | 删除没有成员且没有 ACL 引用的组 |
+| `GET /api/admin/permissions` | 管理员读取权限规则、有效主体和 CSV 版本号 |
+| `PUT /api/admin/permissions` | 管理员校验版本号并原子更新完整权限表 |
 | `GET /api/list?path=...` | 列出当前用户可读的子节点及元数据、版本数、锁持有者和保存策略（`save_mode`；目录自身策略为 `directory_save_mode`） |
 | `POST /api/file/open` | 打开文件并申请编辑锁；需"写"权限才能取得锁，无"写"权限或已被他人持有时返回只读状态 |
 | `POST /api/file/heartbeat` | 以 `{"paths":[...]}` 批量续期；返回成功和失效路径 |
@@ -389,6 +402,8 @@ sudo apt-get install build-essential cmake libboost-system-dev libssl-dev nlohma
 
 ### 7.2 Windows Qt Client
 
+自己用qt软件把client文件夹导入，编译一下。稍许错误自己排查一下。
+
 #### Linux Qt Client
 
 Debian/Ubuntu 桌面环境需要 Qt 6 开发包和对应的 Qt 平台插件：
@@ -416,18 +431,21 @@ Windows CMake 目标使用 GUI 子系统，构建的 exe 不附带控制台窗�
 
 ### 7.3 备份建议
 
-定期备份 `config.json`、`users.sqlite`、`users.sqlite.migrated`、`permissions.csv`、`upload-allowlist.txt`、`upload-denylist.txt`、`/opt/dms/admin/pending_delete.csv`、TLS 证书/CA、TLS 私钥、`filestore` 和 `version_store`。备份时先停止服务；若存在 `user-acl-transaction.json` 或 `user-acl-*` 事务文件，也一并保留，不要手动删除。账户数据库与权限 CSV 应从同一时间点备份；保护备份中的密码哈希、TLS 私钥和内部 refresh token，采用受限访问和加密存储。恢复时先停止服务，再恢复一致的数据集，并检查文件所有者与权限。
+定期备份 `config.json`、`users.sqlite`、`users.sqlite.migrated`、`permissions.csv`、`permissions-admin-backup.csv`、`upload-allowlist.txt`、`upload-denylist.txt`、`/opt/dms/admin/pending_delete.csv`、TLS 证书/CA、TLS 私钥、`filestore` 和 `version_store`。备份时先停止服务；若存在 `user-acl-transaction.json` 或 `user-acl-*` 事务文件，也一并保留，不要手动删除。账户数据库与权限 CSV 应从同一时间点备份；保护备份中的密码哈希、TLS 私钥和内部 refresh token，采用受限访问和加密存储。恢复时先停止服务，再恢复一致的数据集，并检查文件所有者与权限。
 
 ## 8. 代码入口索引
 
-- 服务端 API 路由、权限、锁、版本冲突和上传逻辑：[`src/server_api.cpp`](./src/server_api.cpp)
-- 服务端 HTTP/TLS 会话与监听器：[`src/server_http.cpp`](./src/server_http.cpp)
-- 服务端运行时锁/通知状态和文件监控：[`src/server_internal.hpp`](./src/server_internal.hpp)、[`src/server_runtime.cpp`](./src/server_runtime.cpp)
-- 服务端进程启动、TLS 初始化和信号处理：[`src/server_main.cpp`](./src/server_main.cpp)
-- 文件锁分片锁实现与存储索引类型：[`include/dms/storage.hpp`](./include/dms/storage.hpp)、[`src/storage.cpp`](./src/storage.cpp)
-- 上传扩展名策略模板：[`etc/upload-allowlist.txt`](./etc/upload-allowlist.txt)、[`etc/upload-denylist.txt`](./etc/upload-denylist.txt)
-- CSV 权限规则解析和匹配：[`include/dms/permission_provider.hpp`](./include/dms/permission_provider.hpp)、[`src/permission_provider.cpp`](./src/permission_provider.cpp)
+- 服务端 API 路由、权限、锁、版本冲突和上传逻辑：[`server/src/server_api.cpp`](./server/src/server_api.cpp)
+- 服务端 HTTP/TLS 会话与监听器：[`server/src/server_http.cpp`](./server/src/server_http.cpp)
+- 服务端运行时锁/通知状态和文件监控：[`server/src/server_internal.hpp`](./server/src/server_internal.hpp)、[`server/src/server_runtime.cpp`](./server/src/server_runtime.cpp)
+- 服务端进程启动、TLS 初始化和信号处理：[`server/src/server_main.cpp`](./server/src/server_main.cpp)
+- 用户、组和 SQLite 账户存储：[`server/src/user_store.cpp`](./server/src/user_store.cpp)
+- 文件锁分片锁实现与存储索引类型：[`server/include/dms/storage.hpp`](./server/include/dms/storage.hpp)、[`server/src/storage.cpp`](./server/src/storage.cpp)
+- 上传扩展名策略模板：[`server/etc/upload-allowlist.txt`](./server/etc/upload-allowlist.txt)、[`server/etc/upload-denylist.txt`](./server/etc/upload-denylist.txt)
+- CSV 权限规则解析和匹配：[`server/include/dms/permission_provider.hpp`](./server/include/dms/permission_provider.hpp)、[`server/src/permission_provider.cpp`](./server/src/permission_provider.cpp)
 - Qt 客户端共享辅助函数：[`qt-client/src/main_window_internal.h`](./qt-client/src/main_window_internal.h)
 - Qt 客户端网络、会话、树、文件、菜单、版本和通知：[`qt-client/src/main_window_network.cpp`](./qt-client/src/main_window_network.cpp)、[`qt-client/src/main_window_session.cpp`](./qt-client/src/main_window_session.cpp)、[`qt-client/src/main_window_tree.cpp`](./qt-client/src/main_window_tree.cpp)、[`qt-client/src/main_window_files.cpp`](./qt-client/src/main_window_files.cpp)、[`qt-client/src/main_window_menu.cpp`](./qt-client/src/main_window_menu.cpp)、[`qt-client/src/main_window_versions.cpp`](./qt-client/src/main_window_versions.cpp)、[`qt-client/src/main_window_notifications.cpp`](./qt-client/src/main_window_notifications.cpp)
-- 连接配置模板：[`etc/server-connection.json`](./etc/server-connection.json)
-- 基础测试：[`tests/core_tests.cpp`](./tests/core_tests.cpp)
+- 用户管理窗口：[`qt-client/src/main_window_user_management.cpp`](./qt-client/src/main_window_user_management.cpp)
+- 组管理与权限窗口：[`qt-client/src/main_window_group_management.cpp`](./qt-client/src/main_window_group_management.cpp)、[`qt-client/src/main_window_permission_management.cpp`](./qt-client/src/main_window_permission_management.cpp)
+- 连接配置模板：[`server/etc/server-connection.json`](./server/etc/server-connection.json)
+- 基础测试与端到端测试：[`server/tests/core_tests.cpp`](./server/tests/core_tests.cpp)、[`server/tests/e2e.sh`](./server/tests/e2e.sh)

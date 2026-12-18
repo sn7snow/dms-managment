@@ -35,6 +35,12 @@ struct UserAccount {
     std::int64_t id = 0;
 };
 
+struct GroupAccount {
+    std::int64_t id = 0;
+    std::string name;
+    std::int64_t member_count = 0;
+};
+
 struct Config {
     std::filesystem::path root;
     std::string listen_address = "127.0.0.1";
@@ -88,7 +94,11 @@ public:
     void Logout(const std::string& token);
     std::vector<UserAccount> ListUsers() const;
     std::vector<std::string> Groups() const;
+    std::vector<GroupAccount> ListGroupAccounts() const;
     void SyncPermissionGroups(const std::vector<std::string>& objects);
+    std::int64_t CreateGroup(const std::string& name);
+    void RenameGroup(std::int64_t id, const std::string& name);
+    void DeleteGroup(std::int64_t id);
     std::int64_t CreateUser(const std::string& user,
                             const std::string& password,
                             const std::vector<std::string>& groups,
@@ -122,6 +132,7 @@ private:
 
     UserAccount GetUserByName(const std::string& user) const;
     UserAccount GetUserById(std::int64_t id) const;
+    std::string GetGroupName(std::int64_t id) const;
     std::vector<std::string> GetGroups(std::int64_t id) const;
     void ReplaceGroupsLocked(std::int64_t id,
                              const std::vector<std::string>& groups);
@@ -131,7 +142,7 @@ private:
     bool PreparePermissionMutation(
         const std::string& old_name,
         const std::optional<std::string>& new_name,
-        std::int64_t user_id);
+        std::int64_t subject_id, bool group_subject = false);
     void FinishPermissionMutation();
     std::filesystem::path database_file_;
     std::filesystem::path migration_marker_;

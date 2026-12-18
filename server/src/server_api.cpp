@@ -28,6 +28,7 @@
 #include <optional>
 #include <semaphore>
 #include <sstream>
+#include <set>
 #include <string_view>
 #include <thread>
 #include <unordered_map>
@@ -110,6 +111,111 @@ std::int64_t ParseAdminUserId(const std::string& route,
     return id;
 }
 
+std::int64_t ParseAdminGroupId(const std::string& route) {
+    constexpr std::string_view prefix = "/api/admin/groups/";
+    if (!route.starts_with(prefix)) {
+        throw std::invalid_argument("Invalid group route");
+    }
+    const auto value = std::string_view(route).substr(prefix.size());
+    std::int64_t id = 0;
+    const auto result =
+        std::from_chars(value.data(), value.data() + value.size(), id);
+    if (value.empty() || result.ec != std::errc{} ||
+        result.ptr != value.data() + value.size() || id <= 0) {
+        throw std::invalid_argument("Invalid group identifier");
+    }
+    return id;
+}
+
+Json AdminGroupView(const GroupAccount& group, bool has_acl) {
+    return Json{{"id", group.id},
+                {"name", group.name},
+                {"member_count", group.member_count},
+                {"has_acl", has_acl}};
+}
+
+Json AdminPermissionRuleView(const CsvPermissionProvider::Rule& rule) {
+    return Json{
+        {"path", rule.path + (rule.directory && rule.path != "/" ? "/" : "")},
+        {"object", rule.object},
+        {"read", rule.read},
+        {"write", rule.write},
+        {"delete", rule.remove},
+        {"add_version", rule.add_version},
+        {"delete_version", rule.delete_version},
+        {"save_mode", rule.save_mode == SaveMode::CREATE_NEW ? 1 : 0},
+        {"upload", rule.upload},
+        {"rename", rule.rename}};
+}
+
+std::vector<CsvPermissionProvider::Rule> ParseAdminPermissionRules(
+    const Json& body, const AuthManager& auth) {
+    if (!body.is_object() || !body.contains("revision") ||
+        !body.at("revision").is_string() ||
+        body.at("revision").get<std::string>().size() != 64 ||
+        !body.contains("rules") || !body.at("rules").is_array() ||
+        body.at("rules").size() > 50000) {
+        throw std::invalid_argument("Invalid permissions update");
+    }
+    const auto revision = body.at("revision").get<std::string>();
+    if (!std::all_of(revision.begin(), revision.end(), [](unsigned char ch) {
+            return std::isxdigit(ch) != 0;
+        })) {
+        throw std::invalid_argument("Invalid permissions revision");
+    }
+
+    std::set<std::string> principals{"@all"};
+    for (const auto& account : auth.ListUsers()) principals.insert(account.user);
+    for (const auto& group : auth.Groups()) principals.insert(group);
+
+    std::vector<CsvPermissionProvider::Rule> rules;
+    rules.reserve(body.at("rules").size());
+    for (const auto& value : body.at("rules")) {
+        if (!value.is_object()) {
+            throw std::invalid_argument("Invalid permission rule");
+        }
+        const auto boolean = [&value](const char* name) {
+            if (!value.contains(name) || !value.at(name).is_boolean()) {
+                throw std::invalid_argument(
+                    std::string("Invalid permission field: ") + name);
+            }
+            return value.at(name).get<bool>();
+        };
+        auto raw_path = RequiredString(value, "path");
+        auto object = RequiredString(value, "object");
+        if (raw_path.size() > 4096 ||
+            raw_path.find_first_of("\r\n") != std::string::npos ||
+            !principals.contains(object)) {
+            throw std::invalid_argument("Invalid permission path or object");
+        }
+        CsvPermissionProvider::Rule rule;
+        rule.directory = !raw_path.empty() && raw_path.back() == '/';
+        rule.path = NormalizeLogicalPath(raw_path);
+        rule.object = std::move(object);
+        rule.read = boolean("read");
+        rule.write = boolean("write");
+        rule.remove = boolean("delete");
+        rule.add_version = boolean("add_version");
+        rule.delete_version = boolean("delete_version");
+        rule.upload = boolean("upload");
+        rule.rename = boolean("rename");
+        if (!value.contains("save_mode") ||
+            !value.at("save_mode").is_number_integer()) {
+            throw std::invalid_argument("Invalid permission save mode");
+        }
+        const auto save_mode = value.at("save_mode").get<int>();
+        if (save_mode == 0) {
+            rule.save_mode = SaveMode::OVERWRITE_LAST;
+        } else if (save_mode == 1) {
+            rule.save_mode = SaveMode::CREATE_NEW;
+        } else {
+            throw std::invalid_argument("Invalid permission save mode");
+        }
+        rules.push_back(std::move(rule));
+    }
+    return rules;
+}
+
 void ReleaseUserResources(Runtime& runtime, const std::string& username,
                           const std::vector<std::string>& tokens) {
     for (const auto& session_token : tokens) {
@@ -187,19 +293,136 @@ Response HandleRequest(Runtime& runtime,
     }
     const auto token = BearerToken(request);
 
-    const bool user_admin_route =
+    const bool admin_route =
         route == "/api/admin/users" ||
         route.starts_with("/api/admin/users/") ||
-        route == "/api/admin/groups";
-    if (user_admin_route) {
+        route == "/api/admin/groups" ||
+        route.starts_with("/api/admin/groups/") ||
+        route == "/api/admin/group-management" ||
+        route == "/api/admin/permissions";
+    if (admin_route) {
         if (!user->admin) {
             return ErrorResponse(request, http::status::forbidden,
                                  "Administrator access required");
+        }
+        if (route == "/api/admin/group-management" &&
+            method == http::verb::get) {
+            std::lock_guard lock(runtime.permission_file_mutex);
+            std::set<std::string> acl_objects;
+            for (const auto& object : runtime.permissions.Objects()) {
+                acl_objects.insert(object);
+            }
+            Json groups = Json::array();
+            for (const auto& group : runtime.auth.ListGroupAccounts()) {
+                groups.push_back(AdminGroupView(
+                    group, acl_objects.contains(group.name)));
+            }
+            return JsonResponse(request, http::status::ok,
+                                Json{{"groups", std::move(groups)}});
         }
         if (route == "/api/admin/groups" &&
             method == http::verb::get) {
             return JsonResponse(request, http::status::ok,
                                 Json{{"groups", runtime.auth.Groups()}});
+        }
+        if (route == "/api/admin/groups" &&
+            method == http::verb::post) {
+            const auto body = ParseJson(request.body());
+            const auto name = RequiredString(body, "name");
+            std::int64_t id = 0;
+            {
+                std::lock_guard lock(runtime.permission_file_mutex);
+                id = runtime.auth.CreateGroup(name);
+            }
+            runtime.audit.Write(user->user, ip, "GROUP_CREATE", "",
+                                "创建组 " + name);
+            return JsonResponse(request, http::status::created,
+                                Json{{"id", id}, {"ok", true}});
+        }
+        if (route.starts_with("/api/admin/groups/") &&
+            method == http::verb::put) {
+            const auto id = ParseAdminGroupId(route);
+            const auto body = ParseJson(request.body());
+            const auto name = RequiredString(body, "name");
+            {
+                std::lock_guard lock(runtime.permission_file_mutex);
+                runtime.auth.RenameGroup(id, name);
+            }
+            runtime.ReloadPermissions();
+            runtime.audit.Write(user->user, ip, "GROUP_RENAME", "",
+                                "重命名组 #" + std::to_string(id) +
+                                    " -> " + name);
+            return JsonResponse(request, http::status::ok, Json{{"ok", true}});
+        }
+        if (route.starts_with("/api/admin/groups/") &&
+            method == http::verb::delete_) {
+            const auto id = ParseAdminGroupId(route);
+            std::string name;
+            {
+                std::lock_guard lock(runtime.permission_file_mutex);
+                const auto groups = runtime.auth.ListGroupAccounts();
+                const auto found = std::find_if(
+                    groups.begin(), groups.end(),
+                    [id](const GroupAccount& group) {
+                        return group.id == id;
+                    });
+                if (found == groups.end()) {
+                    return ErrorResponse(request, http::status::not_found,
+                                         "Group not found");
+                }
+                name = found->name;
+                runtime.auth.DeleteGroup(id);
+            }
+            runtime.audit.Write(user->user, ip, "GROUP_DELETE", "",
+                                "删除组 " + name);
+            return JsonResponse(request, http::status::ok, Json{{"ok", true}});
+        }
+        if (route == "/api/admin/permissions" &&
+            method == http::verb::get) {
+            CsvPermissionProvider::AdminSnapshot snapshot;
+            Json rules = Json::array();
+            Json principals = Json::array();
+            {
+                std::lock_guard lock(runtime.permission_file_mutex);
+                snapshot = runtime.permissions.ReadAdminSnapshot();
+                for (const auto& rule : snapshot.rules) {
+                    rules.push_back(AdminPermissionRuleView(rule));
+                }
+                principals.push_back(Json{{"name", "@all"}, {"type", "all"}});
+                for (const auto& account : runtime.auth.ListUsers()) {
+                    principals.push_back(
+                        Json{{"name", account.user}, {"type", "user"}});
+                }
+                for (const auto& group : runtime.auth.Groups()) {
+                    principals.push_back(
+                        Json{{"name", group}, {"type", "group"}});
+                }
+            }
+            return JsonResponse(
+                request, http::status::ok,
+                Json{{"revision", snapshot.revision},
+                     {"rules", std::move(rules)},
+                     {"principals", std::move(principals)}});
+        }
+        if (route == "/api/admin/permissions" &&
+            method == http::verb::put) {
+            const auto body = ParseJson(request.body());
+            CsvPermissionProvider::AdminSnapshot snapshot;
+            {
+                std::lock_guard lock(runtime.permission_file_mutex);
+                const auto rules =
+                    ParseAdminPermissionRules(body, runtime.auth);
+                snapshot = runtime.permissions.ReplaceAdminRules(
+                    body.at("revision").get<std::string>(), rules);
+            }
+            runtime.ReloadPermissions();
+            runtime.audit.Write(
+                user->user, ip, "PERMISSIONS_UPDATE", "",
+                "更新权限表，共 " + std::to_string(snapshot.rules.size()) +
+                    " 条规则");
+            return JsonResponse(request, http::status::ok,
+                                Json{{"revision", snapshot.revision},
+                                     {"ok", true}});
         }
         if (route == "/api/admin/users" &&
             method == http::verb::get) {
@@ -223,8 +446,11 @@ Response HandleRequest(Runtime& runtime,
             if (body.contains("admin") && !body.at("admin").is_boolean()) {
                 throw std::invalid_argument("Invalid admin flag");
             }
-            const auto id =
-                runtime.auth.CreateUser(username, password, groups, admin);
+            std::int64_t id = 0;
+            {
+                std::lock_guard lock(runtime.permission_file_mutex);
+                id = runtime.auth.CreateUser(username, password, groups, admin);
+            }
             runtime.audit.Write(user->user, ip, "USER_CREATE", "",
                                 "创建账户 " + username);
             return JsonResponse(request, http::status::created,
@@ -240,16 +466,23 @@ Response HandleRequest(Runtime& runtime,
             }
             const auto body = ParseJson(request.body());
             const auto password = RequiredString(body, "password");
-            const auto target_users = runtime.auth.ListUsers();
-            const auto found = std::find_if(
-                target_users.begin(), target_users.end(),
-                [id](const UserAccount& account) { return account.id == id; });
-            if (found == target_users.end()) {
-                return ErrorResponse(request, http::status::not_found,
-                                     "User not found");
+            std::string old_username;
+            std::vector<std::string> revoked;
+            {
+                std::lock_guard lock(runtime.permission_file_mutex);
+                const auto target_users = runtime.auth.ListUsers();
+                const auto found = std::find_if(
+                    target_users.begin(), target_users.end(),
+                    [id](const UserAccount& account) {
+                        return account.id == id;
+                    });
+                if (found == target_users.end()) {
+                    return ErrorResponse(request, http::status::not_found,
+                                         "User not found");
+                }
+                old_username = found->user;
+                revoked = runtime.auth.ResetPassword(id, password);
             }
-            const auto old_username = found->user;
-            const auto revoked = runtime.auth.ResetPassword(id, password);
             ReleaseUserResources(runtime, old_username, revoked);
             runtime.audit.Write(user->user, ip, "USER_PASSWORD_RESET", "",
                                 "重置账户密码 " + old_username);
@@ -270,19 +503,26 @@ Response HandleRequest(Runtime& runtime,
                 throw std::invalid_argument(
                     "admin and enabled must be boolean fields");
             }
-            const auto listed = runtime.auth.ListUsers();
-            const auto found = std::find_if(
-                listed.begin(), listed.end(),
-                [id](const UserAccount& account) { return account.id == id; });
-            if (found == listed.end()) {
-                return ErrorResponse(request, http::status::not_found,
-                                     "User not found");
+            std::string old_username;
+            std::vector<std::string> revoked;
+            {
+                std::lock_guard lock(runtime.permission_file_mutex);
+                const auto listed = runtime.auth.ListUsers();
+                const auto found = std::find_if(
+                    listed.begin(), listed.end(),
+                    [id](const UserAccount& account) {
+                        return account.id == id;
+                    });
+                if (found == listed.end()) {
+                    return ErrorResponse(request, http::status::not_found,
+                                         "User not found");
+                }
+                old_username = found->user;
+                revoked = runtime.auth.UpdateUser(
+                    id, username, groups, body.at("admin").get<bool>(),
+                    body.at("enabled").get<bool>());
             }
-            const auto old_username = found->user;
-            const auto revoked = runtime.auth.UpdateUser(
-                id, username, groups, body.at("admin").get<bool>(),
-                body.at("enabled").get<bool>());
-            if (username != old_username) runtime.permissions.Reload();
+            if (username != old_username) runtime.ReloadPermissions();
             ReleaseUserResources(runtime, old_username, revoked);
             runtime.audit.Write(
                 user->user, ip, "USER_UPDATE", "",
@@ -296,17 +536,24 @@ Response HandleRequest(Runtime& runtime,
                 return ErrorResponse(request, http::status::conflict,
                                      "Cannot delete your own account");
             }
-            const auto listed = runtime.auth.ListUsers();
-            const auto found = std::find_if(
-                listed.begin(), listed.end(),
-                [id](const UserAccount& account) { return account.id == id; });
-            if (found == listed.end()) {
-                return ErrorResponse(request, http::status::not_found,
-                                     "User not found");
+            std::string old_username;
+            std::vector<std::string> revoked;
+            {
+                std::lock_guard lock(runtime.permission_file_mutex);
+                const auto listed = runtime.auth.ListUsers();
+                const auto found = std::find_if(
+                    listed.begin(), listed.end(),
+                    [id](const UserAccount& account) {
+                        return account.id == id;
+                    });
+                if (found == listed.end()) {
+                    return ErrorResponse(request, http::status::not_found,
+                                         "User not found");
+                }
+                old_username = found->user;
+                revoked = runtime.auth.DeleteUser(id);
             }
-            const auto old_username = found->user;
-            const auto revoked = runtime.auth.DeleteUser(id);
-            runtime.permissions.Reload();
+            runtime.ReloadPermissions();
             ReleaseUserResources(runtime, old_username, revoked);
             runtime.audit.Write(user->user, ip, "USER_DELETE", "",
                                 "删除账户 " + old_username);
@@ -1374,7 +1621,8 @@ Response SafeHandle(Runtime& runtime,
         const auto status =
             message == "Permission denied"
                 ? http::status::forbidden
-                : message == "User not found"
+                : message == "User not found" ||
+                          message == "Group not found"
                       ? http::status::not_found
                       : http::status::conflict;
         return ErrorResponse(request, status, error.what());
