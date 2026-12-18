@@ -31,7 +31,8 @@ int main() {
                         << "/drawings/,design,1,1,0,0,0,0,1\n"
                         << "/drawings/,renamer,1,0,0,0,0,0,0,1\n"
                         << "/drawings/private/,design,1,0,0,0,0,0,0\n"
-                        << "/drawings/private/,review,0,1,0,0,0,1,0\n";
+                        << "/drawings/private/,review,0,1,0,0,0,1,0\n"
+                        << "/drawings/,alice,1,0,0,0,0,0,0\n";
         }
         dms::CsvPermissionProvider permissions(permissions_file);
         const auto read = permissions.Check("alice", {"design"},
@@ -82,13 +83,95 @@ int main() {
                 "PBKDF2 password verification should succeed");
         Require(!dms::AuthManager::VerifyPassword("wrong-password", salt, hash),
                 "PBKDF2 password verification should reject a wrong password");
-        dms::AuthManager auth({{"qa", salt, hash, {"qa"}, false}});
+        dms::AuthManager auth(
+            root / "etc" / "users.sqlite",
+            root / "etc" / "users.sqlite.migrated", permissions_file,
+            {{"qa", salt, hash, {"qa"}, true},
+             {"alice", salt, hash, {"design"}, false}},
+            permissions.Objects());
         const auto login = auth.Login("qa", "test-password");
         Require(login.has_value(), "Valid credentials should create a session");
         const auto token = login->at("token").get<std::string>();
+        Require(login->at("is_admin").get<bool>(),
+                "Login response should report the database administrator flag");
         const auto session = auth.Resolve(token);
         Require(session && session->user == "qa",
                 "A newly created session should resolve to its user");
+        const auto accounts = auth.ListUsers();
+        const auto initial_groups = auth.Groups();
+        Require(accounts.size() == 2 &&
+                    std::find(initial_groups.begin(), initial_groups.end(),
+                              "renamer") != initial_groups.end() &&
+                    std::find(initial_groups.begin(), initial_groups.end(),
+                              "review") != initial_groups.end(),
+                "Initial migration should populate users and existing groups");
+
+        const auto alice = std::find_if(
+            accounts.begin(), accounts.end(),
+            [](const dms::UserAccount& account) {
+                return account.user == "alice";
+            });
+        Require(alice != accounts.end(),
+                "The migrated account should be present in SQLite");
+        auth.UpdateUser(alice->id, "alice-renamed", {"design"}, false, true);
+        dms::CsvPermissionProvider renamed_permissions(permissions_file);
+        Require(renamed_permissions.Check(
+                    "alice-renamed", {}, "/drawings/plan.dwg",
+                    dms::Action::READ).allowed,
+                "Renaming a user should preserve exact user-specific ACL rules");
+        const auto renamed_users = auth.ListUsers();
+        const auto renamed = std::find_if(
+            renamed_users.begin(), renamed_users.end(),
+            [](const dms::UserAccount& account) {
+                return account.user == "alice-renamed";
+            });
+        Require(renamed != renamed_users.end(),
+                "User rename should update the SQLite account");
+        auth.DeleteUser(renamed->id);
+        dms::CsvPermissionProvider deleted_permissions(permissions_file);
+        const auto remaining_objects = deleted_permissions.Objects();
+        Require(std::find(remaining_objects.begin(), remaining_objects.end(),
+                          "alice-renamed") == remaining_objects.end(),
+                "Deleting a user should remove stale user-specific ACL rules");
+
+        const auto created_id = auth.CreateUser(
+            "newuser", "new-user-initial-password", {"design"}, false);
+        const auto new_user_login =
+            auth.Login("newuser", "new-user-initial-password");
+        Require(new_user_login.has_value(),
+                "New SQLite users should be able to log in");
+        const auto new_user_token =
+            new_user_login->at("token").get<std::string>();
+        const auto revoked = auth.ResetPassword(
+            created_id, "new-user-reset-password");
+        Require(std::find(revoked.begin(), revoked.end(), new_user_token) !=
+                    revoked.end() &&
+                    !auth.Resolve(new_user_token),
+                "Password reset should revoke all existing sessions");
+        const auto reenabled = auth.UpdateUser(
+            created_id, "newuser", {"design"}, false, false);
+        (void)reenabled;
+        Require(!auth.Login("newuser", "new-user-reset-password"),
+                "Disabled accounts must not authenticate");
+        auth.UpdateUser(created_id, "newuser", {"design"}, false, true);
+        Require(auth.Login("newuser", "new-user-reset-password").has_value(),
+                "Re-enabling an account should restore login");
+
+        bool rejected_last_admin = false;
+        const auto administrator = std::find_if(
+            accounts.begin(), accounts.end(),
+            [](const dms::UserAccount& account) { return account.admin; });
+        Require(administrator != accounts.end(),
+                "The migrated administrator should remain marked admin");
+        try {
+            auth.UpdateUser(administrator->id, administrator->user,
+                            administrator->groups, false, true);
+        } catch (const std::domain_error&) {
+            rejected_last_admin = true;
+        }
+        Require(rejected_last_admin,
+                "The last enabled administrator must not be demoted");
+
         auth.Logout(token);
         Require(!auth.Resolve(token), "Logout should revoke the session");
         for (int i = 0; i < 5; ++i) {
@@ -118,13 +201,19 @@ int main() {
             {"refresh_token", std::string(64, 'a')},
             {"users", nlohmann::json::array({
                 {{"user", "qa"}, {"pass_salt", salt},
-                 {"pass_hash", hash}, {"groups", nlohmann::json::array({"qa"})}}
+                 {"pass_hash", hash}, {"groups", nlohmann::json::array({"qa"})},
+                 {"admin", true}}
             })}
         };
         {
             std::ofstream config(config_file);
             config << base_config.dump(2);
         }
+        std::filesystem::permissions(
+            config_file,
+            std::filesystem::perms::owner_read |
+                std::filesystem::perms::owner_write,
+            std::filesystem::perm_options::replace);
         const auto config_without_tls = dms::Config::Load(config_file);
         Require(config_without_tls.tls_cert_file.empty() &&
                     config_without_tls.tls_key_file.empty(),

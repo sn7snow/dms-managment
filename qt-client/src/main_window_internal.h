@@ -29,6 +29,7 @@
 #include <QJsonParseError>
 #include <QLabel>
 #include <QLineEdit>
+#include <QListWidget>
 #include <QMenu>
 #include <QMessageBox>
 #include <QNetworkAccessManager>
@@ -48,6 +49,7 @@
 #include <QVBoxLayout>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QCheckBox>
 #include <QDirIterator>
 #include <QEventLoop>
 #include <QPlainTextEdit>
@@ -55,6 +57,7 @@
 #include <QStringList>
 #include <QPalette>
 #include <QSlider>
+#include <QTableWidget>
 
 #include <utility>
 #include <algorithm>
@@ -177,7 +180,6 @@ constexpr int PermissionCount = 7;
                                            QString* config_path,
                                            QString* error) {
     const auto arguments = QCoreApplication::arguments();
-    bool explicit_config = false;
     for (qsizetype index = 1; index < arguments.size(); ++index) {
         if (arguments.at(index) == "--connection-config") {
             if (index + 1 >= arguments.size()) {
@@ -186,7 +188,6 @@ constexpr int PermissionCount = 7;
                 return false;
             }
             *config_path = arguments.at(index + 1);
-            explicit_config = true;
             break;
         }
     }
@@ -197,10 +198,8 @@ constexpr int PermissionCount = 7;
 
     QFile file(*config_path);
     if (!file.exists()) {
-        if (explicit_config) {
-            *error = QObject::tr("找不到服务器连接配置文件：%1")
-                         .arg(*config_path);
-        }
+        *error = QObject::tr("找不到服务器连接配置文件：%1")
+                     .arg(*config_path);
         return false;
     }
     if (!file.open(QIODevice::ReadOnly)) {

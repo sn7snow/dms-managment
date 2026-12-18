@@ -16,7 +16,6 @@
 #include <memory>
 
 class QCloseEvent;
-class QLineEdit;
 class QLabel;
 class QNetworkAccessManager;
 class QNetworkReply;
@@ -63,6 +62,7 @@ private:
 
     void connectToServer();
     void logout();
+    void showUserManagement();
     void refreshTree();
     void loadChildren(QTreeWidgetItem* parent);
     void addNode(QTreeWidgetItem* parent, const QJsonObject& node);
@@ -113,9 +113,9 @@ private:
     void reloadParent(const QString& path);
 
     QNetworkAccessManager* network_;
-    QLineEdit* endpoint_edit_;
     QPushButton* connect_button_;
     QPushButton* refresh_button_;
+    QPushButton* user_management_button_;
     QPushButton* open_button_;
     QPushButton* save_button_;
     QPushButton* release_all_button_;
@@ -130,6 +130,8 @@ private:
     QUrl base_url_;
     QString token_;
     QString username_;
+    qint64 user_id_ = 0;
+    bool is_admin_ = false;
     QStringList allowed_upload_extensions_;
     bool upload_policy_loaded_ = false;
     QQueue<QString> notification_queue_;
@@ -141,4 +143,5 @@ private:
     QStringList pending_expanded_paths_;
     QHash<QString, OpenDocument> open_documents_;
     QHash<QString, QTreeWidgetItem*> nodes_;
+    QUrl configured_server_url_;
 };

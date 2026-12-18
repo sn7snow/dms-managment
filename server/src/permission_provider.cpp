@@ -254,6 +254,17 @@ void CsvPermissionProvider::Reload() {
     }
 }
 
+std::vector<std::string> CsvPermissionProvider::Objects() const {
+    std::shared_lock lock(mutex_);
+    std::vector<std::string> objects;
+    objects.reserve(rules_by_object_.size());
+    for (const auto& [object, rules] : rules_by_object_) {
+        (void)rules;
+        objects.push_back(object);
+    }
+    return objects;
+}
+
 PermissionResult CsvPermissionProvider::Check(
     const std::string& user,
     const std::vector<std::string>& groups,

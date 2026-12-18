@@ -34,6 +34,7 @@ qt_add_executable(dms-qt-client
     src/main_window_notifications.cpp
     src/main_window_session.cpp
     src/main_window_tree.cpp
+    src/main_window_user_management.cpp
     src/main_window_versions.cpp
 )
 

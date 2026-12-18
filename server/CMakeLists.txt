@@ -29,10 +29,12 @@ find_package(Boost 1.74 REQUIRED COMPONENTS system)
 find_package(OpenSSL REQUIRED COMPONENTS SSL Crypto)
 find_package(nlohmann_json 3.10 REQUIRED)
 find_package(Threads REQUIRED)
+find_package(SQLite3 3.31 REQUIRED)
 
 add_library(dms_core
     src/permission_provider.cpp
     src/storage.cpp
+    src/user_store.cpp
 )
 target_include_directories(dms_core PUBLIC include)
 target_link_libraries(dms_core
@@ -42,6 +44,7 @@ target_link_libraries(dms_core
         OpenSSL::Crypto
         nlohmann_json::nlohmann_json
         Threads::Threads
+        SQLite::SQLite3
 )
 add_executable(dms-server
     src/server_api.cpp

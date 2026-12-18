@@ -67,6 +67,72 @@ struct LoginSlots {
     };
 };
 
+Json AdminUserView(const UserAccount& account) {
+    return Json{{"id", account.id},
+                {"username", account.user},
+                {"groups", account.groups},
+                {"admin", account.admin},
+                {"enabled", account.enabled}};
+}
+
+std::vector<std::string> RequiredStringArray(const Json& body,
+                                             const char* field) {
+    if (!body.contains(field) || !body.at(field).is_array() ||
+        body.at(field).size() > 128) {
+        throw std::invalid_argument(std::string("Invalid field: ") + field);
+    }
+    std::vector<std::string> values;
+    values.reserve(body.at(field).size());
+    for (const auto& value : body.at(field)) {
+        if (!value.is_string()) {
+            throw std::invalid_argument(std::string("Invalid field: ") + field);
+        }
+        values.push_back(value.get<std::string>());
+    }
+    return values;
+}
+
+std::int64_t ParseAdminUserId(const std::string& route,
+                              const std::string& suffix) {
+    constexpr std::string_view prefix = "/api/admin/users/";
+    if (!route.starts_with(prefix) || !route.ends_with(suffix)) {
+        throw std::invalid_argument("Invalid user route");
+    }
+    const auto value = std::string_view(route).substr(
+        prefix.size(), route.size() - prefix.size() - suffix.size());
+    std::int64_t id = 0;
+    const auto result =
+        std::from_chars(value.data(), value.data() + value.size(), id);
+    if (value.empty() || result.ec != std::errc{} ||
+        result.ptr != value.data() + value.size() || id <= 0) {
+        throw std::invalid_argument("Invalid user identifier");
+    }
+    return id;
+}
+
+void ReleaseUserResources(Runtime& runtime, const std::string& username,
+                          const std::vector<std::string>& tokens) {
+    for (const auto& session_token : tokens) {
+        runtime.notifications.Unsubscribe(session_token);
+    }
+    std::vector<std::string> released_paths;
+    {
+        std::lock_guard lock(runtime.document_locks_mutex);
+        for (auto it = runtime.document_locks.begin();
+             it != runtime.document_locks.end();) {
+            if (it->second.user == username) {
+                released_paths.push_back(it->first);
+                it = runtime.document_locks.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (const auto& path : released_paths) {
+        runtime.notifications.PublishRelease(path);
+    }
+}
+
 Response HandleRequest(Runtime& runtime,
                        const http::request<http::string_body>& request,
                        const std::string& ip,
@@ -120,6 +186,134 @@ Response HandleRequest(Runtime& runtime,
         return ErrorResponse(request, http::status::unauthorized, "Authentication required");
     }
     const auto token = BearerToken(request);
+
+    const bool user_admin_route =
+        route == "/api/admin/users" ||
+        route.starts_with("/api/admin/users/") ||
+        route == "/api/admin/groups";
+    if (user_admin_route) {
+        if (!user->admin) {
+            return ErrorResponse(request, http::status::forbidden,
+                                 "Administrator access required");
+        }
+        if (route == "/api/admin/groups" &&
+            method == http::verb::get) {
+            return JsonResponse(request, http::status::ok,
+                                Json{{"groups", runtime.auth.Groups()}});
+        }
+        if (route == "/api/admin/users" &&
+            method == http::verb::get) {
+            Json users = Json::array();
+            for (const auto& account : runtime.auth.ListUsers()) {
+                users.push_back(AdminUserView(account));
+            }
+            return JsonResponse(request, http::status::ok,
+                                Json{{"users", std::move(users)}});
+        }
+        if (route == "/api/admin/users" &&
+            method == http::verb::post) {
+            const auto body = ParseJson(request.body());
+            const auto username = RequiredString(body, "username");
+            const auto password = RequiredString(body, "password");
+            const auto groups = RequiredStringArray(body, "groups");
+            const bool admin =
+                body.contains("admin") && body.at("admin").is_boolean()
+                    ? body.at("admin").get<bool>()
+                    : false;
+            if (body.contains("admin") && !body.at("admin").is_boolean()) {
+                throw std::invalid_argument("Invalid admin flag");
+            }
+            const auto id =
+                runtime.auth.CreateUser(username, password, groups, admin);
+            runtime.audit.Write(user->user, ip, "USER_CREATE", "",
+                                "创建账户 " + username);
+            return JsonResponse(request, http::status::created,
+                                Json{{"id", id}, {"ok", true}});
+        }
+        if (route.starts_with("/api/admin/users/") &&
+            route.ends_with("/password") &&
+            method == http::verb::post) {
+            const auto id = ParseAdminUserId(route, "/password");
+            if (id == user->id) {
+                return ErrorResponse(request, http::status::conflict,
+                                     "Cannot reset your own password here");
+            }
+            const auto body = ParseJson(request.body());
+            const auto password = RequiredString(body, "password");
+            const auto target_users = runtime.auth.ListUsers();
+            const auto found = std::find_if(
+                target_users.begin(), target_users.end(),
+                [id](const UserAccount& account) { return account.id == id; });
+            if (found == target_users.end()) {
+                return ErrorResponse(request, http::status::not_found,
+                                     "User not found");
+            }
+            const auto old_username = found->user;
+            const auto revoked = runtime.auth.ResetPassword(id, password);
+            ReleaseUserResources(runtime, old_username, revoked);
+            runtime.audit.Write(user->user, ip, "USER_PASSWORD_RESET", "",
+                                "重置账户密码 " + old_username);
+            return JsonResponse(request, http::status::ok, Json{{"ok", true}});
+        }
+        if (route.starts_with("/api/admin/users/") &&
+            method == http::verb::put) {
+            const auto id = ParseAdminUserId(route, "");
+            if (id == user->id) {
+                return ErrorResponse(request, http::status::conflict,
+                                     "Cannot modify your own account here");
+            }
+            const auto body = ParseJson(request.body());
+            const auto username = RequiredString(body, "username");
+            const auto groups = RequiredStringArray(body, "groups");
+            if (!body.contains("admin") || !body.at("admin").is_boolean() ||
+                !body.contains("enabled") || !body.at("enabled").is_boolean()) {
+                throw std::invalid_argument(
+                    "admin and enabled must be boolean fields");
+            }
+            const auto listed = runtime.auth.ListUsers();
+            const auto found = std::find_if(
+                listed.begin(), listed.end(),
+                [id](const UserAccount& account) { return account.id == id; });
+            if (found == listed.end()) {
+                return ErrorResponse(request, http::status::not_found,
+                                     "User not found");
+            }
+            const auto old_username = found->user;
+            const auto revoked = runtime.auth.UpdateUser(
+                id, username, groups, body.at("admin").get<bool>(),
+                body.at("enabled").get<bool>());
+            if (username != old_username) runtime.permissions.Reload();
+            ReleaseUserResources(runtime, old_username, revoked);
+            runtime.audit.Write(
+                user->user, ip, "USER_UPDATE", "",
+                "更新账户 " + old_username + " -> " + username);
+            return JsonResponse(request, http::status::ok, Json{{"ok", true}});
+        }
+        if (route.starts_with("/api/admin/users/") &&
+            method == http::verb::delete_) {
+            const auto id = ParseAdminUserId(route, "");
+            if (id == user->id) {
+                return ErrorResponse(request, http::status::conflict,
+                                     "Cannot delete your own account");
+            }
+            const auto listed = runtime.auth.ListUsers();
+            const auto found = std::find_if(
+                listed.begin(), listed.end(),
+                [id](const UserAccount& account) { return account.id == id; });
+            if (found == listed.end()) {
+                return ErrorResponse(request, http::status::not_found,
+                                     "User not found");
+            }
+            const auto old_username = found->user;
+            const auto revoked = runtime.auth.DeleteUser(id);
+            runtime.permissions.Reload();
+            ReleaseUserResources(runtime, old_username, revoked);
+            runtime.audit.Write(user->user, ip, "USER_DELETE", "",
+                                "删除账户 " + old_username);
+            return JsonResponse(request, http::status::ok, Json{{"ok", true}});
+        }
+        return ErrorResponse(request, http::status::not_found, "Not found");
+    }
 
     if (route == "/api/upload-policy" && method == http::verb::get) {
         return JsonResponse(
@@ -1176,9 +1370,13 @@ Response SafeHandle(Runtime& runtime,
         return JsonResponse(request, http::status::bad_request,
                             Json{{"error", "INVALID_REQUEST"}});
     } catch (const std::domain_error& error) {
-        const auto status = std::string_view(error.what()) == "Permission denied"
-                                ? http::status::forbidden
-                                : http::status::not_found;
+        const auto message = std::string_view(error.what());
+        const auto status =
+            message == "Permission denied"
+                ? http::status::forbidden
+                : message == "User not found"
+                      ? http::status::not_found
+                      : http::status::conflict;
         return ErrorResponse(request, status, error.what());
     } catch (const std::exception& error) {
         std::cerr << "Request failed: " << error.what() << '\n';

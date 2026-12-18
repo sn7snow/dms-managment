@@ -21,6 +21,8 @@
 
 #include <nlohmann/json.hpp>
 
+struct sqlite3;
+
 namespace dms {
 
 struct UserAccount {
@@ -29,6 +31,8 @@ struct UserAccount {
     std::string pass_hash;
     std::vector<std::string> groups;
     bool admin = false;
+    bool enabled = true;
+    std::int64_t id = 0;
 };
 
 struct Config {
@@ -43,6 +47,8 @@ struct Config {
 
     static Config Load(const std::filesystem::path& file);
     std::filesystem::path Etc() const;
+    std::filesystem::path UsersDatabaseFile() const;
+    std::filesystem::path UserMigrationMarkerFile() const;
     std::filesystem::path FileStore() const;
     std::filesystem::path VersionStore() const;
     std::filesystem::path Logs() const;
@@ -67,12 +73,32 @@ private:
 
 class AuthManager {
 public:
-    explicit AuthManager(std::vector<UserAccount> users);
+    AuthManager(const std::filesystem::path& database_file,
+                const std::filesystem::path& migration_marker,
+                const std::filesystem::path& permissions_file,
+                std::vector<UserAccount> users,
+                std::vector<std::string> permission_objects);
+    ~AuthManager();
+    AuthManager(const AuthManager&) = delete;
+    AuthManager& operator=(const AuthManager&) = delete;
     std::optional<nlohmann::json> Login(const std::string& user,
                                         const std::string& password,
                                         const std::string& client_ip = {});
     std::optional<UserAccount> Resolve(const std::string& token) const;
     void Logout(const std::string& token);
+    std::vector<UserAccount> ListUsers() const;
+    std::vector<std::string> Groups() const;
+    void SyncPermissionGroups(const std::vector<std::string>& objects);
+    std::int64_t CreateUser(const std::string& user,
+                            const std::string& password,
+                            const std::vector<std::string>& groups,
+                            bool admin);
+    std::vector<std::string> UpdateUser(
+        std::int64_t id, const std::string& user,
+        const std::vector<std::string>& groups, bool admin, bool enabled);
+    std::vector<std::string> ResetPassword(
+        std::int64_t id, const std::string& password);
+    std::vector<std::string> DeleteUser(std::int64_t id);
     std::vector<std::string> Sweep();
     static bool VerifyPassword(const std::string& password,
                                const std::string& salt_hex,
@@ -88,13 +114,29 @@ private:
     };
 
     struct Session {
-        std::string user;
+        std::int64_t user_id = 0;
         std::chrono::steady_clock::time_point expire_at;
     };
 
     static constexpr std::size_t kMaxFailureEntries = 4096;
 
-    std::unordered_map<std::string, UserAccount> users_;
+    UserAccount GetUserByName(const std::string& user) const;
+    UserAccount GetUserById(std::int64_t id) const;
+    std::vector<std::string> GetGroups(std::int64_t id) const;
+    void ReplaceGroupsLocked(std::int64_t id,
+                             const std::vector<std::string>& groups);
+    void InitializeSchema(const std::vector<UserAccount>& users,
+                         const std::vector<std::string>& permission_objects);
+    void RecoverPermissionMutation();
+    bool PreparePermissionMutation(
+        const std::string& old_name,
+        const std::optional<std::string>& new_name,
+        std::int64_t user_id);
+    void FinishPermissionMutation();
+    std::filesystem::path database_file_;
+    std::filesystem::path migration_marker_;
+    std::filesystem::path permissions_file_;
+    ::sqlite3* database_ = nullptr;
     std::string dummy_salt_;
     std::string dummy_hash_;
     mutable std::mutex mutex_;

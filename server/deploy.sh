@@ -2,7 +2,9 @@
 set -euo pipefail
 
 readonly SOURCE_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+readonly TLS_SOURCE_DIR="$(cd -- "$SOURCE_DIR/.." && pwd)/tls"
 readonly INSTALL_ROOT=/opt/dms
+readonly TLS_INSTALL_DIR="$INSTALL_ROOT/etc/tls"
 readonly USER_NAME=dmsm
 readonly GROUP_NAME=dmsm
 
@@ -17,7 +19,7 @@ fi
 
 for command_name in cmake c++ cut flock getent groupadd id install mktemp rm systemctl useradd chown chmod; do
     command -v "$command_name" >/dev/null 2>&1 ||
-        die "missing command '$command_name'; install build/runtime tools first (Debian/Ubuntu: apt-get install build-essential cmake libboost-system-dev libssl-dev nlohmann-json3-dev)"
+        die "missing command '$command_name'; install build/runtime tools first (Debian/Ubuntu: apt-get install build-essential cmake libboost-system-dev libssl-dev nlohmann-json3-dev libsqlite3-dev)"
 done
 
 [[ -d "$SOURCE_DIR" ]] ||
@@ -32,6 +34,8 @@ for path in etc admin filestore version_store logs run .http-tmp bin; do
     [[ ! -L "$INSTALL_ROOT/$path" ]] ||
         die "refusing symbolic runtime directory: $INSTALL_ROOT/$path"
 done
+[[ ! -L "$TLS_INSTALL_DIR" ]] ||
+    die "refusing symbolic TLS directory: $TLS_INSTALL_DIR"
 [[ -f "$INSTALL_ROOT/etc/config.json" && ! -L "$INSTALL_ROOT/etc/config.json" ]] ||
     die "prepare $INSTALL_ROOT/etc/config.json before deploying; the script never installs or overwrites production configuration"
 
@@ -39,6 +43,35 @@ for filename in permissions.csv upload-allowlist.txt upload-denylist.txt; do
     [[ -f "$INSTALL_ROOT/etc/$filename" && ! -L "$INSTALL_ROOT/etc/$filename" ]] ||
         die "required policy file missing or symbolic link: $INSTALL_ROOT/etc/$filename"
 done
+
+tls_file_count=0
+for filename in server.crt server.key ca.crt; do
+    tls_file="$TLS_INSTALL_DIR/$filename"
+    [[ ! -L "$tls_file" ]] ||
+        die "refusing symbolic TLS file: $tls_file"
+    if [[ -e "$tls_file" ]]; then
+        [[ -f "$tls_file" && -s "$tls_file" ]] ||
+            die "TLS destination is not a non-empty regular file: $tls_file"
+        ((tls_file_count += 1))
+    fi
+done
+
+if ((tls_file_count == 3)); then
+    tls_action=skip
+elif ((tls_file_count != 0)); then
+    die "incomplete TLS files in $TLS_INSTALL_DIR; refusing to mix certificates and keys"
+else
+    [[ ! -e "$TLS_INSTALL_DIR" || -d "$TLS_INSTALL_DIR" ]] ||
+        die "TLS destination exists but is not a directory: $TLS_INSTALL_DIR"
+    [[ -d "$TLS_SOURCE_DIR" && ! -L "$TLS_SOURCE_DIR" ]] ||
+        die "TLS source directory is missing or unsafe: $TLS_SOURCE_DIR"
+    for filename in server.crt server.key ca.crt; do
+        tls_file="$TLS_SOURCE_DIR/$filename"
+        [[ -f "$tls_file" && ! -L "$tls_file" && -s "$tls_file" ]] ||
+            die "required TLS source file is missing or unsafe: $tls_file"
+    done
+    tls_action=install
+fi
 
 build_dir=$(mktemp -d "${TMPDIR:-/tmp}/dms-build.XXXXXX")
 cleanup() {
@@ -49,8 +82,6 @@ trap cleanup EXIT
 cmake -S "$SOURCE_DIR" -B "$build_dir" \
     -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
 cmake --build "$build_dir" --parallel
-
-install -d -o root -g root -m 0755 "$INSTALL_ROOT" "$INSTALL_ROOT/run"
 
 for unit in dms-server.service dms-cron.service dms-cron.timer; do
     if systemctl is-active --quiet "$unit"; then
@@ -64,6 +95,8 @@ for path in "$INSTALL_ROOT/run/dms.pid" "$INSTALL_ROOT/admin/pending_delete.csv.
         die "another DMS process is active (lock held at $path); stop the existing user service/job before deploying"
     fi
 done
+
+install -d -o root -g root -m 0755 "$INSTALL_ROOT" "$INSTALL_ROOT/run"
 
 if ! getent group "$GROUP_NAME" >/dev/null 2>&1; then
     groupadd --system "$GROUP_NAME"
@@ -104,6 +137,7 @@ for path in etc admin filestore version_store logs run .http-tmp; do
         "$INSTALL_ROOT/$path"
     chown -R --no-dereference "$USER_NAME:$GROUP_NAME" "$INSTALL_ROOT/$path"
 done
+chmod 0700 "$INSTALL_ROOT/etc"
 
 if [[ ! -e "$INSTALL_ROOT/admin/pending_delete.csv" ]]; then
     install -o "$USER_NAME" -g "$GROUP_NAME" -m 0600 /dev/null \
@@ -119,6 +153,40 @@ for filename in config.json permissions.csv upload-allowlist.txt upload-denylist
     chown "$USER_NAME:$GROUP_NAME" "$INSTALL_ROOT/etc/$filename"
     chmod 0600 "$INSTALL_ROOT/etc/$filename"
 done
+
+if [[ "$tls_action" == install ]]; then
+    install -d -o "$USER_NAME" -g "$GROUP_NAME" -m 0700 "$TLS_INSTALL_DIR"
+    install -o "$USER_NAME" -g "$GROUP_NAME" -m 0644 \
+        "$TLS_SOURCE_DIR/server.crt" "$TLS_INSTALL_DIR/server.crt"
+    install -o "$USER_NAME" -g "$GROUP_NAME" -m 0600 \
+        "$TLS_SOURCE_DIR/server.key" "$TLS_INSTALL_DIR/server.key"
+    install -o "$USER_NAME" -g "$GROUP_NAME" -m 0644 \
+        "$TLS_SOURCE_DIR/ca.crt" "$TLS_INSTALL_DIR/ca.crt"
+    printf 'Installed TLS runtime files from %s to %s (CA private key was not copied).\n' \
+        "$TLS_SOURCE_DIR" "$TLS_INSTALL_DIR"
+else
+    printf 'TLS runtime files already exist in %s; skipping copy.\n' \
+        "$TLS_INSTALL_DIR"
+fi
+
+for path in \
+    "$INSTALL_ROOT/etc/users.sqlite" \
+    "$INSTALL_ROOT/etc/users.sqlite-wal" \
+    "$INSTALL_ROOT/etc/users.sqlite-shm" \
+    "$INSTALL_ROOT/etc/users.sqlite-journal" \
+    "$INSTALL_ROOT/etc/users.sqlite.migrated" \
+    "$INSTALL_ROOT/etc/users.sqlite.migrated.tmp."* \
+    "$INSTALL_ROOT/etc/user-acl-transaction.json" \
+    "$INSTALL_ROOT/etc/user-acl-backup-"*.csv \
+    "$INSTALL_ROOT/etc/user-acl-temporary-"*.csv \
+    "$INSTALL_ROOT/etc/user-acl-recovery-"*; do
+    [[ -e "$path" || -L "$path" ]] || continue
+    [[ ! -L "$path" ]] || die "refusing symbolic account state file: $path"
+    [[ -f "$path" ]] || die "account state path is not a regular file: $path"
+    chown "$USER_NAME:$GROUP_NAME" "$path"
+    chmod 0600 "$path"
+done
+
 if [[ -e "$INSTALL_ROOT/etc/file_metadata.json" ]]; then
     [[ ! -L "$INSTALL_ROOT/etc/file_metadata.json" ]] ||
         die "refusing symbolic metadata file"

@@ -148,7 +148,8 @@ struct Runtime {
                             config.UploadDenylistFile()),
           permissions(config.PermissionsFile()),
           pending(config.PendingFile()),
-          auth(config.users),
+          auth(config.UsersDatabaseFile(), config.UserMigrationMarkerFile(),
+               config.PermissionsFile(), config.users, permissions.Objects()),
           audit(config.Logs()) {
         std::filesystem::create_directories(config.FileStore());
         std::filesystem::create_directories(config.VersionStore());
@@ -198,11 +199,15 @@ struct Runtime {
     void Reload() {
         std::unique_lock lock(pending_gate);
         permissions.Reload();
+        auth.SyncPermissionGroups(permissions.Objects());
         pending.Reload();
         tree.Build(config.FileStore());
     }
 
-    void ReloadPermissions() { permissions.Reload(); }
+    void ReloadPermissions() {
+        permissions.Reload();
+        auth.SyncPermissionGroups(permissions.Objects());
+    }
 
     void ReloadPending() {
         std::unique_lock lock(pending_gate);

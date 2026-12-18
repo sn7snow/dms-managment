@@ -260,41 +260,49 @@ Config Config::Load(const std::filesystem::path& file) {
         throw std::runtime_error(
             "tls_cert_file and tls_key_file must either both be set or both be empty");
     }
-    if (!document.contains("users") || !document.at("users").is_array()) {
-        throw std::runtime_error("Missing or invalid config field: users");
+    if (document.contains("users") && !document.at("users").is_array()) {
+        throw std::runtime_error("Invalid config field: users");
     }
-    for (const auto& item : document.at("users")) {
-        if (!item.is_object() || !item.contains("groups") ||
-            !item.at("groups").is_array()) {
-            throw std::runtime_error("Each config user requires a groups array");
-        }
-        UserAccount account;
-        account.user = JsonString(item, "user");
-        account.pass_salt = JsonString(item, "pass_salt");
-        account.pass_hash = JsonString(item, "pass_hash");
-        for (const auto& group : item.at("groups")) {
-            if (!group.is_string()) {
-                throw std::runtime_error("User groups must be strings");
+    if (document.contains("users")) {
+        for (const auto& item : document.at("users")) {
+            if (!item.is_object() || !item.contains("groups") ||
+                !item.at("groups").is_array()) {
+                throw std::runtime_error(
+                    "Each config user requires a groups array");
             }
-            account.groups.push_back(group.get<std::string>());
+            UserAccount account;
+            account.user = JsonString(item, "user");
+            account.pass_salt = JsonString(item, "pass_salt");
+            account.pass_hash = JsonString(item, "pass_hash");
+            for (const auto& group : item.at("groups")) {
+                if (!group.is_string()) {
+                    throw std::runtime_error("User groups must be strings");
+                }
+                account.groups.push_back(group.get<std::string>());
+            }
+            account.admin = item.value("admin", false);
+            if (account.user.empty() ||
+                account.user.find_first_of(",\r\n") != std::string::npos) {
+                throw std::runtime_error("Invalid configured user name");
+            }
+            if (FromHex(account.pass_salt).size() < 16 ||
+                FromHex(account.pass_hash).size() != 32) {
+                throw std::runtime_error(
+                    "Invalid PBKDF2 salt/hash for user: " + account.user);
+            }
+            config.users.push_back(std::move(account));
         }
-        account.admin = item.value("admin", false);
-        if (account.user.empty() || account.user.find_first_of(",\r\n") != std::string::npos) {
-            throw std::runtime_error("Invalid configured user name");
-        }
-        if (FromHex(account.pass_salt).size() < 16 ||
-            FromHex(account.pass_hash).size() != 32) {
-            throw std::runtime_error("Invalid PBKDF2 salt/hash for user: " + account.user);
-        }
-        config.users.push_back(std::move(account));
-    }
-    if (config.users.empty()) {
-        throw std::runtime_error("At least one user must be configured");
     }
     return config;
 }
 
 std::filesystem::path Config::Etc() const { return root / "etc"; }
+std::filesystem::path Config::UsersDatabaseFile() const {
+    return Etc() / "users.sqlite";
+}
+std::filesystem::path Config::UserMigrationMarkerFile() const {
+    return Etc() / "users.sqlite.migrated";
+}
 std::filesystem::path Config::FileStore() const { return root / "filestore"; }
 std::filesystem::path Config::VersionStore() const { return root / "version_store"; }
 std::filesystem::path Config::Logs() const { return root / "logs"; }
@@ -411,112 +419,6 @@ std::string MakeRandomToken() {
         throw std::runtime_error("Cryptographic random generator failed");
     }
     return ToHex(bytes.data(), bytes.size());
-}
-
-AuthManager::AuthManager(std::vector<UserAccount> users)
-    : dummy_salt_(MakeRandomToken()), dummy_hash_(MakeRandomToken()) {
-    for (auto& user : users) {
-        const auto username = user.user;
-        if (!users_.emplace(username, std::move(user)).second) {
-            throw std::runtime_error("Duplicate configured user");
-        }
-    }
-}
-
-std::optional<nlohmann::json> AuthManager::Login(const std::string& user,
-                                                 const std::string& password,
-                                                 const std::string& client_ip) {
-    // 退避键同时包含来源地址：攻击者无法从自己的机器把某个账号永久锁死。
-    const std::string throttle_key = user + '\n' + client_ip;
-    const auto now = std::chrono::steady_clock::now();
-    {
-        std::lock_guard lock(mutex_);
-        const auto failure = failures_.find(throttle_key);
-        if (failure != failures_.end() && failure->second.count >= 5 &&
-            now < failure->second.until) {
-            return std::nullopt;
-        }
-    }
-
-    const auto found = users_.find(user);
-    const bool password_ok = VerifyPassword(
-        password,
-        found == users_.end() ? dummy_salt_ : found->second.pass_salt,
-        found == users_.end() ? dummy_hash_ : found->second.pass_hash);
-    if (found == users_.end() || !password_ok) {
-        const auto failed_at = std::chrono::steady_clock::now();
-        std::lock_guard lock(mutex_);
-        auto& failure = failures_[throttle_key];
-        failure.last_failure = failed_at;
-        if (failure.count < 10) ++failure.count;
-        if (failure.count >= 5) {
-            const int exponent = std::min(failure.count - 5, 5);
-            // 上限 60 秒：够挡住在线爆破，不足以变成对受害者的长期拒绝服务。
-            const int delay_seconds = std::min(60, 15 * (1 << exponent));
-            failure.until = failed_at + std::chrono::seconds(delay_seconds);
-        } else {
-            failure.until = failed_at + std::chrono::minutes(30);
-        }
-        // 失败表必须有硬上限：用户名长度已被调用方限制，但请求数不受限。
-        if (failures_.size() > kMaxFailureEntries) {
-            failures_.erase(failures_.begin());
-        }
-        return std::nullopt;
-    }
-
-    const auto token = MakeRandomToken();
-    {
-        std::lock_guard lock(mutex_);
-        // 成功登录只清理本来源的计数，不影响其他来源。
-        failures_.erase(throttle_key);
-        tokens_.insert_or_assign(
-            token, Session{user, std::chrono::steady_clock::now() +
-                                     std::chrono::hours(8)});
-    }
-    return nlohmann::json{{"token", token},
-                          {"user", user},
-                          {"groups", found->second.groups}};
-}
-
-std::optional<UserAccount> AuthManager::Resolve(const std::string& token) const {
-    std::lock_guard lock(mutex_);
-    const auto session = tokens_.find(token);
-    if (session == tokens_.end()) {
-        return std::nullopt;
-    }
-    if (std::chrono::steady_clock::now() >= session->second.expire_at) {
-        return std::nullopt;
-    }
-    const auto user = users_.find(session->second.user);
-    return user == users_.end() ? std::nullopt
-                                : std::optional<UserAccount>(user->second);
-}
-
-void AuthManager::Logout(const std::string& token) {
-    std::lock_guard lock(mutex_);
-    tokens_.erase(token);
-}
-
-std::vector<std::string> AuthManager::Sweep() {
-    std::vector<std::string> expired_tokens;
-    const auto now = std::chrono::steady_clock::now();
-    std::lock_guard lock(mutex_);
-    for (auto it = tokens_.begin(); it != tokens_.end();) {
-        if (now >= it->second.expire_at) {
-            expired_tokens.push_back(it->first);
-            it = tokens_.erase(it);
-        } else {
-            ++it;
-        }
-    }
-    for (auto it = failures_.begin(); it != failures_.end();) {
-        if (now - it->second.last_failure >= std::chrono::minutes(30)) {
-            it = failures_.erase(it);
-        } else {
-            ++it;
-        }
-    }
-    return expired_tokens;
 }
 
 AuditLog::AuditLog(std::filesystem::path directory)

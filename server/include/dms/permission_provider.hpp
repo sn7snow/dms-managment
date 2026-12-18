@@ -36,6 +36,7 @@ public:
                            const std::string& path,
                            Action action) override;
     void Reload() override;
+    std::vector<std::string> Objects() const;
 
     struct Rule {
         std::string path;

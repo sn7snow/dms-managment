@@ -1,5 +1,7 @@
 # Drawing File Management System 产品说明
 
+当前版本：**v2.3.0**。版本历史和版本功能概览见 [version.md](./version.md)。
+
 ## 1. 产品概述
 
 Drawing File Management System（DMS）用于在局域网内集中管理图纸和其他文件。Linux 服务端保存文件、版本、权限和审计信息；Windows Qt 客户端提供浏览、上传、下载、编辑锁和版本管理界面。
@@ -33,9 +35,9 @@ DMS 服务端和客户端源码采用 GPL-3.0-or-later，仓库中的 `LICENSE` 
 ### 3.1 连接和登录
 
 1. 启动 `dms-qt-client`。
-2. 客户端默认读取程序目录中的 `server-connection.json`；也可以在服务器地址栏直接修改地址。
-3. 确认 CA 已安装到 Windows 信任存储，且地址中的主机名/IP 与服务器证书 SAN 匹配。
-4. 输入用户名和密码并登录。失败登录按「用户名 + 来源 IP」累计；连续失败 5 次后从 15 秒起退避，单次最长 60 秒，且只影响同一来源地址。会话令牌 8 小时过期，过期后重新登录。修改地址后，重新连接即可使用新服务器。
+2. 点击“连接并登录”，在弹窗中输入服务器 IP、用户名和密码。连接使用的协议与端口从程序目录的 `server-connection.json` 读取，不会在主窗口或登录弹窗中显示。
+3. 确认 CA 已安装到客户端操作系统信任存储，且输入的 IP 与服务器证书 SAN 匹配。
+4. 登录后主窗口不显示服务器地址。若需改用其他服务器 IP，可在下次连接时输入；协议和端口仍由 `server-connection.json` 决定。失败登录按「用户名 + 来源 IP」累计；连续失败 5 次后从 15 秒起退避，单次最长 60 秒，且只影响同一来源地址。会话令牌 8 小时过期，过期后重新登录。
 
 ### 3.2 上传本地文件
 
@@ -81,53 +83,41 @@ DMS 服务端和客户端源码采用 GPL-3.0-or-later，仓库中的 `LICENSE` 
 
 ## 4. 用户、组和权限
 
-### 4.1 用户与组
+### 4.1 用户、组和账户安全
 
-运行配置 `/opt/dms/etc/config.json` 保存用户、PBKDF2 salt/hash、所属组和 `admin` 标志。该标志目前仅作为配置元数据读取，不会自动授予文件权限、审批权限或用户管理权限；实际文件操作仍由 `permissions.csv` 决定。当前默认示例分组为：
+v2.3.0 起，应用账户与组成员关系由 `/opt/dms/etc/users.sqlite` 管理，数据库只保存密码盐值与 PBKDF2-HMAC-SHA256 哈希，不保存明文密码。应用账户不是 Linux 系统账户；不会创建 shell 登录用户，也不会读写 `/etc/passwd` 或 `/etc/group`。
 
-| 组 | 成员 |
+SQLite 使用以下关系：
+
+| 表 | 内容 |
 |---|---|
-| `g1` | `u01`、`u02` |
-| `g2` | `u03`、`u04` |
-| `g3` | `u05`、`u06` |
-| `g4` | `u07`、`u08` |
-| `g5` | `u09`、`u10` |
+| `users` | 稳定用户 ID、用户名、密码哈希、管理员标志、启用状态 |
+| `dms_groups` | 组 ID 和组名 |
+| `user_groups` | 用户与组的多对多成员关系 |
 
-实际用户清单以服务器 `config.json` 为准。账户由系统操作者添加；Qt 客户端没有用户管理功能，应用内的 `admin` 用户也不能新增账户。
+用户可以属于多个组，文件访问权限仍由 `permissions.csv` 决定。`admin` 只允许访问客户端的用户管理功能，不会绕过文件 ACL，也不会授权编辑删除审批队列。
 
-### 4.1.1 修改组名
-1. 改组名需要同时修改两个地方：
-修改 /opt/dms/etc/config.json
-将用户的 groups 数组中的旧组名改为新组名。例如：
-"groups": ["新组名"]
+#### 首次升级与数据库文件
 
-2. 修改 /opt/dms/etc/permissions.csv
-将对应的对象名统一改为新组名。例如：
-/1.技术部,新组名,1,0,0,0,0,0,0,0
+首次启动 v2.3.0 时，服务会将旧版 `config.json` 中的用户、密码哈希、所属组和管理员标志导入 SQLite；同时核对权限 CSV 中的 ACL 主体，为可识别的组名建立组记录。首次迁移成功后，`config.json` 的 `users` 字段只作为旧配置留存，不再是在线账户的权威来源；之后新增、删除或修改用户都通过客户端完成。迁移状态记录在 `/opt/dms/etc/users.sqlite.migrated` 中，防止数据库丢失后自动从旧配置复活已删除账户。
 
-3. 修改后重启服务使配置重新加载：
-sudo systemctl restart dms-server.service
+`users.sqlite`、迁移标记、账户 ACL 变更事务文件及其备份都应由服务账号拥有且不可被其他用户读写。部署脚本会收紧 `/opt/dms/etc` 目录和已存在数据库/标记的权限；服务创建的新数据库文件使用仅属主可读写的权限。**备份时将 SQLite 数据库、迁移标记和 `permissions.csv` 作为一组保存**，并限制备份访问。运行服务时不要直接编辑 SQLite 文件。
 
+如果数据库缺失但迁移标记仍在，服务会拒绝启动，而不会把旧 `config.json` 账户重新导入。请停止服务后恢复一致的数据库、标记和权限 CSV 备份；如果数据库损坏或迁移被中断，不要直接删除标记来绕过检查，应先保全数据并核对备份。
 
-#### 系统操作者新增用户
+#### 客户端用户管理
 
-1. 在服务器受信任的交互式终端运行 `/opt/dms/bin/dms-server --hash-password`，按提示输入新用户密码。命令输出 `pass_salt` 和 `pass_hash`；不要把密码作为命令行参数，也不要保存明文密码。
-2. 备份 `/opt/dms/etc/config.json`，在 `users` 数组中加入一个账户对象。把哈希工具输出的盐值和哈希原样填入，设置唯一的 `user`、所属 `groups`，并通常设为 `"admin": false`：
+管理员登录后，点击主窗口“刷新”后面的“用户管理”按钮，可新增、删除、改名、改组、重置密码以及停用/启用用户。每次账户变更都会撤销目标用户的现有会话并释放其文件锁；目标用户需要重新登录。用户管理 API 在服务端重新检查管理员身份，按钮的隐藏/禁用不是授权边界。
 
-   ```json
-   {
-     "user": "newuser",
-     "pass_salt": "<命令输出的 pass_salt>",
-     "pass_hash": "<命令输出的 pass_hash>",
-     "groups": ["g1"],
-     "admin": false
-   }
-   ```
+- 新账户和重置密码要求至少 12 字节、最多 256 字节；密码经 API 请求发送到服务端计算 PBKDF2 哈希，不进入审计日志。远程连接必须使用 TLS。
+- 管理员不能在这个管理窗口修改或删除自己的账户；必须由另一位管理员操作。
+- 系统始终拒绝删除、停用或降级最后一位启用管理员。部署时应至少保留一位可用管理员。
+- 用户名不能重复，也不能再次使用已经删除或改名释放的旧用户名，避免遗留 ACL 被重新激活。
+- 组成员关系可在管理窗口中调整，但只可选已有组。本版不提供组本身的新增、删除或改名界面；相关功能留待后续版本。
 
-3. 在 `/opt/dms/etc/permissions.csv` 中为该组或用户配置必要的最小权限。
-4. 检查 JSON/CSV 格式后重启服务：`sudo systemctl restart dms-server.service`。账户在服务启动时加载；新用户应重新登录客户端。
+改名时，如果 `permissions.csv` 有精确匹配的用户主体行，服务会保留权限位并同步改名；删除用户时会删除其精确匹配的个人 ACL 行，防止同名新账户继承旧授权。涉及权限文件变更时，服务会先在 `/opt/dms/etc` 留下受限权限的权限文件备份，并使用事务记录支持中断恢复。如果用户名同时作为一个组名并出现在 ACL 中，或新用户名已有 ACL 规则，服务会拒绝该改名/删除请求，避免误改组授权或意外合并权限；请先由系统操作者审查 ACL 主体冲突。
 
-配置包含口令摘要和服务内部 refresh token，应限制为系统操作者可读写。把账户加入名为 `admin` 的组或将字段设为 `true`，都不会自动授予超级用户权限。
+组名来自现有成员关系和权限 CSV 中可识别的组主体；服务在权限文件重新加载时同步加入新出现的组名，但不会自动删除组。权限 CSV 的主体字段没有独立的“用户/组”类型标记，因此迁移时无法消除同名歧义。不要让用户名和组名重名；变更前核对相关 ACL。
 
 ### 4.2 `permissions.csv`
 
@@ -163,9 +153,7 @@ sudo systemctl restart dms-server.service
 
 ### 4.3 管理员权限说明
 
-`config.json` 中 `"admin": false` 表示该账户没有被配置标记为管理员；当前代码不会依据此字段授予或撤销操作权限。`admin: true` 同样只是账户元数据，不会自动绕过 `permissions.csv`，也不提供客户端用户管理或审批功能。账户在 Qt 客户端可访问的文件及操作完全由权限 CSV 决定。
-
-当前部署的 `/,admin,1,0,0,0,0,0,0,0` 规则使名为 `admin` 的账号沿路径继承读取权限，但不授予写、删、手动增版、手动删版、上传或重命名权限。因此它可在客户端浏览其有读权限的文件，但不能通过应用添加用户、编辑审批队列或执行敏感系统操作。账户添加和审批队列维护由系统操作者在服务器侧处理。
+SQLite 中 `users.is_admin=1` 的启用账户可以使用用户管理 API；其他账户即使直接构造请求也会由服务端拒绝。管理员角色不提供文件操作特权，文件浏览、下载、上传、编辑和删除仍按 `permissions.csv` 检查。目录删除审批队列仍由受信任的系统操作者维护，不开放给 Qt 用户管理功能。
 
 ## 5. 连接配置与 IP/端口变更
 
@@ -189,7 +177,7 @@ sudo systemctl restart dms-server.service
 }
 ```
 
-服务器 IP 变化后，只需把 `host` 改为新地址；端口变化时改 `port`。客户端启动后会以此文件为默认连接地址，无需因地址变化重写或重新编译代码。界面地址栏仍可临时覆盖该地址。也可用以下方式指定其他配置文件：
+服务器 IP 变化后，可将 `host` 改为新地址，或在连接弹窗中输入新 IP；端口变化时改 `port`。协议、端口不会在界面显示，连接时始终使用此文件中的设置。配置文件缺失或无效时，客户端会提示错误并禁用连接。也可用以下方式指定其他配置文件：
 
 ```powershell
 .\dms-qt-client.exe --connection-config "C:\DMS\server-connection.json"
@@ -202,13 +190,31 @@ sudo systemctl restart dms-server.service
 - `listen_address: "0.0.0.0"` 表示监听所有网络接口，不是客户端要连接的 IP。
 - `port` 是服务端端口，应与客户端连接 JSON 中的端口保持一致。
 - TLS 证书和密钥路径由 `tls_cert_file` 与 `tls_key_file` 配置。
-- `tls_ca_file` 是可选的 CA 证书路径，供 `dms-cron` 验证本机 HTTPS 服务端证书。当前部署配置为 `/opt/dms/etc/tls/ca.crt`，证书由 `/home/snow07/rootCA.crt` 对应的本地 CA 签发。该文件应是 CA 公钥证书，不是服务器私钥，也不是服务器 leaf 证书。
+- `tls_ca_file` 是供 `dms-cron` 验证本机 HTTPS 服务端证书的 CA 公钥证书路径。不要把 CA 私钥填入该字段。
 
 局域网部署时，除更新客户端连接 JSON 外，还要确认服务器端口可达、Windows/WSL 或 Linux 防火墙允许该端口、证书 SAN 覆盖客户端使用的主机名/IP，并且客户端信任签发 CA。不要为解决证书问题关闭 TLS 校验。
 
 `server-connection.json` 只保存地址，不保存密码或 token；可以分发给客户端。`config.json` 包含密码摘要与内部 refresh token，应保持受限权限，不要分发或提交到版本库。
 
 refresh token:只是内部server-cron用来在本地回环是通知服务器：server-cron已完成审批删除，你（服务器）需要重新加载。该token可以自己定义，但必需大于等于32字符，不能是点位符，不能是单一字符。推荐 openssl rand -base64 48 生成一个。
+
+#### 开发环境证书生成
+
+项目根目录的 `generate_tls.sh` 用于本地开发环境。运行 `./generate_tls.sh` 会在本目录生成 `tls/`，其中包含 `ca.key`、`ca.crt`、`server.key` 和 `server.crt`；同时将服务运行需要的 `server.crt`、`server.key`、`ca.crt` 安装到 `/opt/dms/etc/tls/`。CA 私钥 `ca.key` 不会复制到服务器目录。脚本要求 `openssl`，安装到 `/opt/dms` 时需要 sudo；也可用 `./generate_tls.sh --generate-only` 仅生成本地文件。
+
+证书 SAN 包含 `127.0.0.1`、`localhost`，以及 `192.168.1.1` 至 `192.168.1.254` 的每个 IPv4 地址。X.509 证书不支持在 IP SAN 中写 CIDR 通配范围，因此脚本逐个列出 `192.168.1.0/24` 的可用主机地址；`.0` 是网段地址、`.255` 是广播地址，都不是服务器监听地址。更换子网时需要重新签发证书。
+
+证书复制后，在 `/opt/dms/etc/config.json` 中设置以下路径，并将 `listen_address` 设为服务器实际绑定的地址（例如 `192.168.1.120`，不要填网段地址）：
+
+```json
+{
+  "tls_cert_file": "/opt/dms/etc/tls/server.crt",
+  "tls_key_file": "/opt/dms/etc/tls/server.key",
+  "tls_ca_file": "/opt/dms/etc/tls/ca.crt"
+}
+```
+
+脚本不会改写 `config.json`、客户端连接配置或重启服务。客户端应使用 `https`，主机名/IP 必须与证书 SAN 匹配。自签名开发 CA 还需安装到 Qt 客户端所在操作系统的信任存储；服务器上的 `tls_ca_file` 仅供服务端 cron 使用，不会自动使 Qt 客户端信任 CA。所有生成文件和脚本都被 `.gitignore` 忽略；不要把 `ca.key` 或 `server.key` 复制到客户端。
 
 ### 5.3 上传扩展名策略
 
@@ -303,6 +309,12 @@ CA 证书是公钥证书，可以分发给客户端；服务端私钥必须保�
 | API | 用途 |
 |---|---|
 | `POST /api/login` | 登录并取得 bearer token |
+| `GET /api/admin/users` | 管理员读取用户清单（仅返回 ID、用户名、组、管理员/启用状态；不返回口令材料） |
+| `POST /api/admin/users` | 管理员新增用户，服务端校验输入并计算密码哈希 |
+| `PUT /api/admin/users/{id}` | 管理员改名、改组、变更管理员或启用状态 |
+| `POST /api/admin/users/{id}/password` | 管理员重置其他用户密码并撤销其会话 |
+| `DELETE /api/admin/users/{id}` | 管理员删除其他用户及精确匹配的个人 ACL |
+| `GET /api/admin/groups` | 管理员读取可分配的组名；本版不提供组增删改 |
 | `GET /api/list?path=...` | 列出当前用户可读的子节点及元数据、版本数、锁持有者和保存策略（`save_mode`；目录自身策略为 `directory_save_mode`） |
 | `POST /api/file/open` | 打开文件并申请编辑锁；需"写"权限才能取得锁，无"写"权限或已被他人持有时返回只读状态 |
 | `POST /api/file/heartbeat` | 以 `{"paths":[...]}` 批量续期；返回成功和失效路径 |
@@ -338,7 +350,7 @@ CA 证书是公钥证书，可以分发给客户端；服务端私钥必须保�
 Ubuntu/Debian 安装依赖并构建：
 
 ```sh
-sudo apt-get install build-essential cmake libboost-system-dev libssl-dev nlohmann-json3-dev
+sudo apt-get install build-essential cmake libboost-system-dev libssl-dev nlohmann-json3-dev libsqlite3-dev
 cmake -S server -B server/build -DCMAKE_BUILD_TYPE=Release
 cmake --build server/build --parallel
 ctest --test-dir server/build --output-on-failure
@@ -363,11 +375,13 @@ sudo /home/dms-management/server/deploy.sh
 systemctl status dms-server.service dms-cron.timer
 ```
 
-脚本检查构建依赖但不会自动安装；Debian/Ubuntu 缺少依赖时可运行：
+脚本检查构建依赖（包括 SQLite 3.31+ 开发库）但不会自动安装；缺少依赖时会在停止现有服务前失败。Debian/Ubuntu 缺少依赖时可运行：
 
 ```sh
-sudo apt-get install build-essential cmake libboost-system-dev libssl-dev nlohmann-json3-dev
+sudo apt-get install build-essential cmake libboost-system-dev libssl-dev nlohmann-json3-dev libsqlite3-dev
 ```
+
+部署时脚本会检查 `/opt/dms/etc/tls/` 中是否已有 `server.crt`、`server.key` 和 `ca.crt`。三者齐全时保留并跳过复制；三者都不存在时，从源码同级的 `tls/` 安装这三个运行文件，设置服务账号所有权及私钥 `0600` 权限。CA 私钥 `ca.key` 不会复制到服务器。若目标目录中只有部分文件，脚本会在停止服务前中止，避免混用证书和密钥。TLS 证书源文件是本机开发产物且由 `.gitignore` 排除；使用新克隆的源码部署时，若目标端也没有证书，需先运行 `./generate_tls.sh` 生成它们。部署脚本不会改写 `config.json`，须单独确认其中 TLS 路径和客户端 CA 信任已配置。
 
 脚本创建无登录的系统用户和同名组 `dmsm`，将 `dms-server`、审批 cron 和每日 timer 安装为系统级 systemd 单元，并以 `dmsm` 身份运行。程序和 unit 文件由 root 管理；`/opt/dms` 下必要的数据、配置和运行目录归 `dmsm` 所有。已有文件库、版本、日志、配置和审批目录会保留内容，脚本会递归迁移这些目录的所有权，因此大文件库首次迁移可能需要较长时间。配置文件不会从模板覆盖；配置维护需通过 `sudo`。脚本要求配置及策略文件已经存在，且拒绝相关运行目录为符号链接。
 
@@ -402,7 +416,7 @@ Windows CMake 目标使用 GUI 子系统，构建的 exe 不附带控制台窗�
 
 ### 7.3 备份建议
 
-定期备份 `config.json`、`permissions.csv`、`upload-allowlist.txt`、`upload-denylist.txt`、`/opt/dms/admin/pending_delete.csv`、TLS 证书/CA、TLS 私钥、`filestore` 和 `version_store`。备份包含敏感凭据的配置时，应限制访问并采用加密存储。恢复时先停止服务，再恢复数据和配置，并检查文件所有者与权限。
+定期备份 `config.json`、`users.sqlite`、`users.sqlite.migrated`、`permissions.csv`、`upload-allowlist.txt`、`upload-denylist.txt`、`/opt/dms/admin/pending_delete.csv`、TLS 证书/CA、TLS 私钥、`filestore` 和 `version_store`。备份时先停止服务；若存在 `user-acl-transaction.json` 或 `user-acl-*` 事务文件，也一并保留，不要手动删除。账户数据库与权限 CSV 应从同一时间点备份；保护备份中的密码哈希、TLS 私钥和内部 refresh token，采用受限访问和加密存储。恢复时先停止服务，再恢复一致的数据集，并检查文件所有者与权限。
 
 ## 8. 代码入口索引
 

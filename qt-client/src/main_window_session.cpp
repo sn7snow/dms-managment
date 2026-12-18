@@ -6,9 +6,9 @@
 MainWindow::MainWindow(QWidget* parent)
     : QMainWindow(parent),
       network_(new QNetworkAccessManager(this)),
-      endpoint_edit_(new QLineEdit(this)),
       connect_button_(new QPushButton(tr("连接并登录"), this)),
       refresh_button_(new QPushButton(tr("刷新"), this)),
+      user_management_button_(new QPushButton(tr("用户管理"), this)),
       open_button_(new QPushButton(tr("打开"), this)),
       save_button_(new QPushButton(tr("上传本地文件"), this)),
       status_label_(new QLabel(tr("未连接"), this)),
@@ -22,8 +22,6 @@ MainWindow::MainWindow(QWidget* parent)
     resize(960, 680);
 
     QSettings settings;
-    endpoint_edit_->setPlaceholderText(
-        tr("HTTPS 服务地址，例如 https://dms.example.com:8080"));
     QString configured_endpoint;
     QString connection_config_path;
     QString connection_config_error;
@@ -34,31 +32,26 @@ MainWindow::MainWindow(QWidget* parent)
         QMessageBox::warning(this, tr("服务器连接配置"),
                              connection_config_error);
     }
-    // Prefer the portable file so address changes do not depend on per-user settings.
-    endpoint_edit_->setText(
-        has_connection_config
-            ? configured_endpoint
-            : settings.value("server/endpoint",
-                             "https://127.0.0.1:8080").toString());
-    endpoint_edit_->setClearButtonEnabled(true);
+    if (has_connection_config) {
+        configured_server_url_ = QUrl(configured_endpoint);
+    }
+    connect_button_->setEnabled(has_connection_config);
     refresh_button_->setEnabled(false);
+    user_management_button_->setEnabled(false);
     release_all_button_ = new QPushButton(tr("RAs"), this);
     release_all_button_->setEnabled(false);
     open_button_->setEnabled(false);
     save_button_->setEnabled(false);
 
-    auto* connection_layout = new QHBoxLayout;
-    connection_layout->addWidget(new QLabel(tr("服务器:"), this));
-    connection_layout->addWidget(endpoint_edit_, 1);
-    connection_layout->addWidget(release_all_button_);
-    connection_layout->addWidget(connect_button_);
-    connection_layout->addWidget(refresh_button_);
-
     auto* action_layout = new QHBoxLayout;
     action_layout->addWidget(open_button_);
     action_layout->addWidget(save_button_);
-    action_layout->addStretch();
     action_layout->addWidget(status_label_);
+    action_layout->addStretch();
+    action_layout->addWidget(release_all_button_);
+    action_layout->addWidget(connect_button_);
+    action_layout->addWidget(refresh_button_);
+    action_layout->addWidget(user_management_button_);
 
     tree_->setColumnCount(9);
     tree_->setHeaderLabels({
@@ -92,7 +85,6 @@ MainWindow::MainWindow(QWidget* parent)
     auto* central = new QWidget(this);
     central->setObjectName("centralBackground");
     auto* layout = new QVBoxLayout(central);
-    layout->addLayout(connection_layout);
     layout->addLayout(action_layout);
     layout->addWidget(message_view_);
     layout->addWidget(tree_, 1);
@@ -147,6 +139,8 @@ MainWindow::MainWindow(QWidget* parent)
             });
     connect(refresh_button_, &QPushButton::clicked,
             this, &MainWindow::refreshTree);
+    connect(user_management_button_, &QPushButton::clicked,
+            this, &MainWindow::showUserManagement);
     connect(release_all_button_, &QPushButton::clicked,
             this, &MainWindow::releaseAllServerLocks);
     connect(open_button_, &QPushButton::clicked,
@@ -180,16 +174,20 @@ MainWindow::MainWindow(QWidget* parent)
 }
 
 void MainWindow::connectToServer() {
+    if (!configured_server_url_.isValid()) return;
+
     QDialog dialog(this);
     dialog.setWindowTitle(tr("连接服务器"));
     auto* form = new QFormLayout(&dialog);
-    auto* endpoint = new QLineEdit(endpoint_edit_->text(), &dialog);
+    auto* server_ip =
+        new QLineEdit(configured_server_url_.host(), &dialog);
     auto* username = new QLineEdit(&dialog);
     auto* password = new QLineEdit(&dialog);
+    server_ip->setPlaceholderText(tr("IPv4 或 IPv6 地址"));
     password->setEchoMode(QLineEdit::Password);
     username->setPlaceholderText(tr("用户名"));
     password->setPlaceholderText(tr("密码"));
-    form->addRow(tr("服务器地址"), endpoint);
+    form->addRow(tr("服务器 IP"), server_ip);
     form->addRow(tr("用户名"), username);
     form->addRow(tr("密码"), password);
     auto* buttons = new QDialogButtonBox(
@@ -199,21 +197,24 @@ void MainWindow::connectToServer() {
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     if (dialog.exec() != QDialog::Accepted) return;
 
-    auto server_url = endpoint->text().trimmed();
-    if (!server_url.contains("://")) server_url.prepend("https://");
-    QUrl parsed_url(server_url);
-    const auto scheme = parsed_url.scheme().toLower();
-    const auto host = parsed_url.host();
+    const auto host = server_ip->text().trimmed();
     QHostAddress address;
-    const bool loopback = host.compare("localhost", Qt::CaseInsensitive) == 0 ||
-                          (address.setAddress(host) && address.isLoopback());
-    if (!parsed_url.isValid() || host.isEmpty() ||
-        !parsed_url.userName().isEmpty() || !parsed_url.password().isEmpty() ||
-        !parsed_url.query().isEmpty() || !parsed_url.fragment().isEmpty() ||
+    if (host.isEmpty() || !address.setAddress(host)) {
+        QMessageBox::warning(
+            this, tr("服务器 IP 无效"),
+            tr("请输入有效的 IPv4 或 IPv6 地址。"));
+        return;
+    }
+
+    QUrl parsed_url = configured_server_url_;
+    parsed_url.setHost(host);
+    const auto scheme = parsed_url.scheme().toLower();
+    const bool loopback = address.isLoopback();
+    if (!parsed_url.isValid() || parsed_url.host().isEmpty() ||
         (scheme != "https" && !(scheme == "http" && loopback))) {
         QMessageBox::warning(
             this, tr("服务器地址无效"),
-            tr("远程服务器必须使用 HTTPS。仅允许对 localhost 使用 HTTP。"));
+            tr("远程服务器必须使用 HTTPS。仅允许对回环 IP 使用 HTTP。"));
         return;
     }
     if (username->text().trimmed().isEmpty() || password->text().isEmpty()) {
@@ -226,12 +227,8 @@ void MainWindow::connectToServer() {
     parsed_url.setQuery(QString{});
     parsed_url.setFragment(QString{});
     base_url_ = parsed_url;
-    endpoint_edit_->setText(parsed_url.toString(QUrl::StripTrailingSlash));
-    endpoint_edit_->setEnabled(false);
     connect_button_->setEnabled(false);
     status_label_->setText(tr("正在登录…"));
-    QSettings settings;
-    settings.setValue("server/endpoint", endpoint_edit_->text());
 
     const QByteArray body = QJsonDocument(QJsonObject{
         {"user", username->text().trimmed()},
@@ -245,7 +242,6 @@ void MainWindow::connectToServer() {
                     const QByteArray response = reply->readAll();
                     if (reply->error() != QNetworkReply::NoError) {
                         token_.clear();
-                        endpoint_edit_->setEnabled(true);
                         connect_button_->setEnabled(true);
                         status_label_->setText(tr("登录失败"));
                         showReplyError(reply, tr("登录"));
@@ -255,7 +251,6 @@ void MainWindow::connectToServer() {
                     const auto object = document.object();
                     const auto token = object.value("token").toString();
                     if (!document.isObject() || token.isEmpty()) {
-                        endpoint_edit_->setEnabled(true);
                         connect_button_->setEnabled(true);
                         status_label_->setText(tr("登录失败"));
                         QMessageBox::warning(
@@ -267,9 +262,12 @@ void MainWindow::connectToServer() {
                     allowed_upload_extensions_.clear();
                     upload_policy_loaded_ = false;
                     username_ = object.value("user").toString(attempted_user);
+                    user_id_ = object.value("user_id").toInteger();
+                    is_admin_ = object.value("is_admin").toBool(false);
                     connect_button_->setText(tr("注销"));
                     connect_button_->setEnabled(true);
                     refresh_button_->setEnabled(true);
+                    user_management_button_->setEnabled(is_admin_);
                     release_all_button_->setEnabled(true);
                     status_label_->setText(tr("已连接：%1").arg(username_));
                     refreshTree();
@@ -348,6 +346,8 @@ void MainWindow::logout() {
     }
     token_.clear();
     username_.clear();
+    user_id_ = 0;
+    is_admin_ = false;
     allowed_upload_extensions_.clear();
     upload_policy_loaded_ = false;
     notifications_request_in_flight_ = false;
@@ -359,10 +359,10 @@ void MainWindow::logout() {
     children_requests_.clear();
     nodes_.clear();
     tree_->clear();
-    endpoint_edit_->setEnabled(true);
     connect_button_->setText(tr("连接并登录"));
     connect_button_->setEnabled(true);
     refresh_button_->setEnabled(false);
+    user_management_button_->setEnabled(false);
     release_all_button_->setEnabled(false);
     open_button_->setEnabled(false);
     save_button_->setEnabled(false);

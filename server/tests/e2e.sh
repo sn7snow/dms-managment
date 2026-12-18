@@ -24,6 +24,7 @@ mkdir -p "$data_dir/etc"
 "$python" - "$data_dir" "$port" <<'PY'
 import hashlib
 import json
+import os
 import pathlib
 import sys
 
@@ -44,13 +45,22 @@ config = {
         "pass_salt": salt,
         "pass_hash": password_hash,
         "groups": ["qa"],
+        "admin": True,
+    }, {
+        "user": "alice",
+        "pass_salt": salt,
+        "pass_hash": password_hash,
+        "groups": ["qa"],
+        "admin": False,
     }],
 }
 (root / "etc" / "config.json").write_text(json.dumps(config), encoding="utf-8")
+os.chmod(root / "etc" / "config.json", 0o600)
 (root / "etc" / "permissions.csv").write_text(
     "路径,对象(部门/用户),读,写,删,手动增版,手动删版,保存策略,上传,重命名/移动\n"
     "/,@all,0,0,0,0,0,0,0,0\n"
     "/,qa,1,1,1,0,0,0,1,1\n"
+    "/,alice,1,0,0,0,0,0,0,0\n"
     "/new/,qa,1,1,1,0,0,1,1,1\n",
     encoding="utf-8",
 )
@@ -95,6 +105,100 @@ login_response=$("$curl" --fail --silent --show-error \
 token=$("$python" -c \
     'import json,sys; print(json.load(sys.stdin)["token"])' <<<"$login_response")
 auth_header="Authorization: Bearer $token"
+
+admin_users=$("$curl" --fail --silent --show-error \
+    -H "$auth_header" "$base_url/api/admin/users")
+"$python" -c \
+    'import json,sys; users=json.load(sys.stdin)["users"]; assert len(users)==2 and any(u["username"]=="qa" and u["admin"] for u in users) and all("password_hash" not in u for u in users)' \
+    <<<"$admin_users"
+groups=$("$curl" --fail --silent --show-error \
+    -H "$auth_header" "$base_url/api/admin/groups")
+"$python" -c \
+    'import json,sys; assert "qa" in json.load(sys.stdin)["groups"]' \
+    <<<"$groups"
+
+created=$("$curl" --fail --silent --show-error \
+    -H "$auth_header" -H 'Content-Type: application/json' \
+    --data '{"username":"newuser","password":"initial-strong-password","groups":["qa"],"admin":false}' \
+    "$base_url/api/admin/users")
+new_user_id=$("$python" -c \
+    'import json,sys; print(json.load(sys.stdin)["id"])' <<<"$created")
+non_admin_login=$("$curl" --fail --silent --show-error \
+    -H 'Content-Type: application/json' \
+    --data '{"user":"newuser","pass":"initial-strong-password"}' \
+    "$base_url/api/login")
+non_admin_token=$("$python" -c \
+    'import json,sys; r=json.load(sys.stdin); assert not r["is_admin"]; print(r["token"])' \
+    <<<"$non_admin_login")
+admin_status=$("$curl" --silent --output /dev/null --write-out '%{http_code}' \
+    -H "Authorization: Bearer $non_admin_token" \
+    "$base_url/api/admin/users")
+[[ "$admin_status" == 403 ]] || {
+    echo "Non-admin user management request returned HTTP $admin_status" >&2
+    exit 1
+}
+
+alice_id=$("$python" -c \
+    'import json,sys; print(next(u["id"] for u in json.load(sys.stdin)["users"] if u["username"]=="alice"))' \
+    <<<"$admin_users")
+"$curl" --fail --silent --show-error -X PUT \
+    -H "$auth_header" -H 'Content-Type: application/json' \
+    --data '{"username":"renamed-alice","groups":["qa"],"admin":false,"enabled":true}' \
+    "$base_url/api/admin/users/$alice_id" >/dev/null
+grep -q '^/,renamed-alice,1,0,0,0,0,0,0,0$' \
+    "$data_dir/etc/permissions.csv"
+renamed_login=$("$curl" --fail --silent --show-error \
+    -H 'Content-Type: application/json' \
+    --data '{"user":"renamed-alice","pass":"dms-e2e-password"}' \
+    "$base_url/api/login")
+renamed_token=$("$python" -c \
+    'import json,sys; print(json.load(sys.stdin)["token"])' <<<"$renamed_login")
+"$curl" --fail --silent --show-error \
+    -H "Authorization: Bearer $renamed_token" \
+    "$base_url/api/list?path=%2F" >/dev/null
+
+"$curl" --fail --silent --show-error -X POST \
+    -H "$auth_header" -H 'Content-Type: application/json' \
+    --data '{"password":"reset-strong-password"}' \
+    "$base_url/api/admin/users/$alice_id/password" >/dev/null
+old_password_status=$("$curl" --silent --output /dev/null --write-out '%{http_code}' \
+    -H "Authorization: Bearer $renamed_token" \
+    "$base_url/api/upload-policy")
+[[ "$old_password_status" == 401 ]] || {
+    echo "Password reset did not revoke the previous session" >&2
+    exit 1
+}
+new_password_login=$("$curl" --fail --silent --show-error \
+    -H 'Content-Type: application/json' \
+    --data '{"user":"renamed-alice","pass":"reset-strong-password"}' \
+    "$base_url/api/login")
+new_password_token=$("$python" -c \
+    'import json,sys; print(json.load(sys.stdin)["token"])' <<<"$new_password_login")
+
+"$curl" --fail --silent --show-error -X PUT \
+    -H "$auth_header" -H 'Content-Type: application/json' \
+    --data '{"username":"renamed-alice","groups":["qa"],"admin":false,"enabled":false}' \
+    "$base_url/api/admin/users/$alice_id" >/dev/null
+disabled_status=$("$curl" --silent --output /dev/null --write-out '%{http_code}' \
+    -H "Authorization: Bearer $new_password_token" \
+    "$base_url/api/upload-policy")
+[[ "$disabled_status" == 401 ]] || {
+    echo "Disabling an account did not revoke the existing session" >&2
+    exit 1
+}
+"$curl" --fail --silent --show-error -X PUT \
+    -H "$auth_header" -H 'Content-Type: application/json' \
+    --data '{"username":"renamed-alice","groups":["qa"],"admin":false,"enabled":true}' \
+    "$base_url/api/admin/users/$alice_id" >/dev/null
+
+"$curl" --fail --silent --show-error -X DELETE \
+    -H "$auth_header" "$base_url/api/admin/users/$alice_id" >/dev/null
+if grep -q '^/,renamed-alice,' "$data_dir/etc/permissions.csv"; then
+    echo "Deleting an account left its ACL subject behind" >&2
+    exit 1
+fi
+"$curl" --fail --silent --show-error -X DELETE \
+    -H "$auth_header" "$base_url/api/admin/users/$new_user_id" >/dev/null
 
 list_response=$("$curl" --fail --silent --show-error \
     -H "$auth_header" "$base_url/api/list?path=%2F")
@@ -199,4 +303,4 @@ metadata = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
 assert "/renamed.dwg" not in metadata and metadata["/bootstrap.dwg"]["owner"] == "bootstrap"
 PY
 
-echo "DMS login/list/upload/rename/delete E2E passed"
+echo "DMS authentication, account management, file API E2E passed"
